@@ -2,8 +2,8 @@
  * Contrat de l'agent IA repas (2 étapes) et simulation hors-ligne.
  *  1. Reconnaissance : photo (ou texte) → plat + aliments + quantités estimées, que l'opérateur corrige.
  *  2. Calcul : aliments confirmés + quantités → macros par aliment (protéines, glucides, lipides, kcal, IG).
- * En production les deux étapes appellent l'API Claude côté serveur (packages/ai). Sans clé API,
- * la simulation ci-dessous prend le relais pour que la démo fonctionne.
+ * En production les deux étapes appellent le moteur IA côté serveur (packages/ai : IA interne par défaut).
+ * Sans moteur IA configuré, la simulation ci-dessous prend le relais.
  */
 import { FOOD_DB } from './nutrition';
 import type { MealItemInput } from './services';
@@ -20,13 +20,13 @@ export interface Recognition {
   items: RecognizedItem[];
   /** Confiance globale 0-1. */
   confidence: number;
-  analyzer: 'claude' | 'mock';
+  analyzer: 'internal_ai' | 'claude' | 'mock';
   note?: string;
 }
 
 export interface NutritionResult {
   items: MealItemInput[];
-  analyzer: 'claude' | 'mock';
+  analyzer: 'internal_ai' | 'claude' | 'mock';
   note?: string;
 }
 
@@ -35,6 +35,8 @@ const PORTION_GRAMS: Record<string, number> = {
   oats: 80, skyr: 150, banana: 120, eggs: 150, bread: 70, coffee: 200, chicken: 150, rice: 200, broccoli: 150, salmon: 140,
   sweetpotato: 200, pasta: 250, beef: 125, salad: 100, lentils: 180, tuna: 120, wrap: 220, shake: 300, almonds: 30, apple: 150,
   pizza: 250, fries: 150, burger: 220, cheese: 150, quinoa: 180, dates: 50,
+  avocado: 100, olive_oil: 10, turkey: 150, ham: 90, shrimp: 120, tofu: 125, greek_yogurt: 150, peanut_butter: 30,
+  green_beans: 150, courgette: 150, tomato: 150, potato: 200, chickpeas: 150, dark_chocolate: 20, orange: 150, berries: 120, bread_white: 70,
 };
 
 const DISHES: Array<{ dish: string; keys: string[] }> = [
@@ -48,11 +50,11 @@ const DISHES: Array<{ dish: string; keys: string[] }> = [
 
 const normalize = (s: string) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
 
-const STOP = new Set(['avec', 'nature', 'blanc', 'pave', 'verte', 'complet', 'completes', 'parts', 'flocons', 'des', 'les', 'aux']);
+const STOP = new Set(['avec', 'nature', 'blanc', 'pave', 'verte', 'complet', 'completes', 'parts', 'flocons', 'des', 'les', 'aux', 'de', 'du']);
 const KEYWORDS = Object.entries(FOOD_DB).map(([k, f]) => ({
   key: k,
   food: f,
-  words: [k, ...normalize(f.name).split(/[^a-z]+/).filter((w) => w.length > 2 && !STOP.has(w))],
+  words: [k.replace(/_/g, ' '), ...normalize(f.name).split(/[^a-z]+/).filter((w) => w.length > 2 && !STOP.has(w))],
 }));
 
 /** Cherche un aliment du référentiel par son nom (pour la simulation et la saisie manuelle). */
@@ -60,6 +62,25 @@ export function findFood(name: string): [string, (typeof FOOD_DB)[string]] | und
   const n = normalize(name);
   const hit = KEYWORDS.find((k) => k.words.some((w) => n.includes(w)));
   return hit ? [hit.key, hit.food] : undefined;
+}
+
+/** Résout un aliment dans la table locale CIQUAL si trouvé (sans appel IA). */
+export function lookupLocalItem(i: RecognizedItem): MealItemInput | null {
+  const found = findFood(i.name);
+  if (!found) return null;
+  const g = PORTION_GRAMS[found[0]] ?? 100;
+  const b = found[1].base;
+  const k = i.grams / g;
+  return {
+    name: i.name,
+    emoji: i.emoji || found[1].emoji,
+    grams: i.grams,
+    proteinG: round(b.proteinG * k, 1),
+    carbsG: round(b.carbsG * k, 1),
+    fatG: round(b.fatG * k, 1),
+    kcal: Math.round(b.kcal * k),
+    glycemicIndex: found[1].glycemicIndex,
+  };
 }
 
 export function mockRecognize(input: { text?: string; seed?: string }): Recognition {
@@ -85,7 +106,7 @@ export function mockRecognize(input: { text?: string; seed?: string }): Recognit
     items: d.keys.map((k) => ({ name: FOOD_DB[k].name, emoji: FOOD_DB[k].emoji, grams: Math.round((PORTION_GRAMS[k] * r.range(0.8, 1.25)) / 5) * 5 })),
     confidence: round(r.range(0.7, 0.92), 2),
     analyzer: 'mock',
-    note: 'Simulation : aucune clé API Claude configurée.',
+    note: 'Simulation locale : aucun moteur IA connecté.',
   };
 }
 
@@ -97,24 +118,18 @@ export function mockNutrition(items: RecognizedItem[]): NutritionResult {
     analyzer: 'mock',
     note: 'Simulation : macros tirées du référentiel interne.',
     items: items.map((i) => {
-      const found = findFood(i.name);
-      const per100 = found
-        ? (() => {
-            const g = PORTION_GRAMS[found[0]] ?? 100;
-            const b = found[1].base;
-            return { proteinG: (b.proteinG * 100) / g, carbsG: (b.carbsG * 100) / g, fatG: (b.fatG * 100) / g, kcal: (b.kcal * 100) / g, glycemicIndex: found[1].glycemicIndex };
-          })()
-        : DEFAULT_PER100;
+      const hit = lookupLocalItem(i);
+      if (hit) return hit;
       const k = i.grams / 100;
       return {
         name: i.name,
         emoji: i.emoji,
         grams: i.grams,
-        proteinG: round(per100.proteinG * k, 1),
-        carbsG: round(per100.carbsG * k, 1),
-        fatG: round(per100.fatG * k, 1),
-        kcal: Math.round(per100.kcal * k),
-        glycemicIndex: per100.glycemicIndex,
+        proteinG: round(DEFAULT_PER100.proteinG * k, 1),
+        carbsG: round(DEFAULT_PER100.carbsG * k, 1),
+        fatG: round(DEFAULT_PER100.fatG * k, 1),
+        kcal: Math.round(DEFAULT_PER100.kcal * k),
+        glycemicIndex: DEFAULT_PER100.glycemicIndex,
       };
     }),
   };

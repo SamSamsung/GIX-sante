@@ -13,6 +13,7 @@
  * avec le type de payload `personal_api`.
  */
 import type { Activity, ActivityDetails, ActivityStats, DailyMetrics, SleepSegment, SleepSession } from '../types';
+import { trimp } from '../scoring/common';
 import { round, toISODate } from '../util';
 import { emptyBatch, type NormalizedBatch, type ProviderContext } from './types';
 
@@ -111,12 +112,6 @@ const num = (x: number | null | undefined) => (typeof x === 'number' && Number.i
 /** « 2026-11-29 19:04:57 » (GMT) → ISO. */
 const gmt = (s: string) => new Date(`${s.replace(' ', 'T')}Z`).toISOString();
 
-/** Charge simplifiée (TRIMP de Banister, FCmax 190 / FCrepos 55). */
-function trimp(durationMin: number, avgHr: number, hrRest = 55, hrMax = 190) {
-  const x = Math.max(0, Math.min(1, (avgHr - hrRest) / (hrMax - hrRest)));
-  return round(durationMin * x * 0.64 * Math.exp(1.92 * x));
-}
-
 /**
  * Sans hypnogramme détaillé, les phases sont posées en cycles de ~90 min proportionnels aux totaux,
  * pour que le graphe de nuit reste lisible ; les totaux, eux, sont exactement ceux de Garmin.
@@ -154,6 +149,7 @@ export function normalizeGarminPersonal(p: GarminPersonalPayload, { operatorId, 
   p = { ...p, dailies: Array.isArray(p.dailies) ? p.dailies : [], sleeps: Array.isArray(p.sleeps) ? p.sleeps : [], hrv: Array.isArray(p.hrv) ? p.hrv : [], activities: Array.isArray(p.activities) ? p.activities : [] };
   const hrvByDate = new Map(p.hrv.filter((h) => num(h.lastNightAvg)).map((h) => [h.calendarDate, h.lastNightAvg!]));
   const rhrByDate = new Map(p.dailies.filter((d) => num(d.heartRate?.restingValue)).map((d) => [d.calendarDate, d.heartRate!.restingValue!]));
+  const sleepDates = new Set<string>();
 
   for (const d of p.dailies) {
     const steps = num(d.movement?.steps?.value);
@@ -185,6 +181,7 @@ export function normalizeGarminPersonal(p: GarminPersonalPayload, { operatorId, 
     const start = num(s.sleepStartTimestampGMT);
     const end = num(s.sleepEndTimestampGMT);
     if (!s.calendarDate || start === undefined || end === undefined || !num(s.sleepTimeSeconds)) continue;
+    sleepDates.add(s.calendarDate);
     const totals = {
       deep: round((s.deepSleepSeconds ?? 0) / 60),
       light: round((s.lightSleepSeconds ?? 0) / 60),
@@ -208,6 +205,9 @@ export function normalizeGarminPersonal(p: GarminPersonalPayload, { operatorId, 
       stagesUnknown: totals.deep + totals.rem === 0 ? true : undefined,
     };
     out.sleeps.push(session);
+  }
+  for (const [date, avgHrv] of hrvByDate) {
+    if (!sleepDates.has(date)) out.sleepPatches!.push({ operatorId, date, provider: 'garmin', deviceId: device.id, avgHrv });
   }
 
   for (const a of p.activities) {

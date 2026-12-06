@@ -17,11 +17,14 @@ export class RetryQueue {
   private jobs: Job[] = [];
   readonly dead: Job[] = [];
   readonly done: string[] = [];
+  private totalDone = 0;
+  private totalDead = 0;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(
     private handler: (job: Job) => Promise<void> | void,
     private maxAttempts = 5,
+    private opts: { maxHistory?: number; baseDelayMs?: number; onDead?: (job: Job) => void } = {},
   ) {}
 
   push(kind: string, payload: unknown) {
@@ -32,7 +35,7 @@ export class RetryQueue {
   }
 
   stats() {
-    return { pending: this.jobs.length, dead: this.dead.length, done: this.done.length };
+    return { pending: this.jobs.length, dead: this.totalDead, done: this.totalDone };
   }
 
   private running = false;
@@ -46,20 +49,27 @@ export class RetryQueue {
   private async tick() {
     this.timer = null;
     this.running = true;
+    const maxHistory = this.opts.maxHistory ?? 500;
+    const baseDelay = this.opts.baseDelayMs ?? 1000;
     const now = Date.now();
     const ready = this.jobs.filter((j) => j.nextAt <= now);
     for (const job of ready) {
       try {
         await this.handler(job);
         this.jobs = this.jobs.filter((j) => j !== job);
+        this.totalDone++;
         this.done.push(job.id);
+        if (this.done.length > maxHistory) this.done.splice(0, this.done.length - maxHistory);
       } catch (e) {
         job.attempts++;
         job.lastError = (e as Error).message;
         if (job.attempts >= this.maxAttempts) {
           this.jobs = this.jobs.filter((j) => j !== job);
+          this.totalDead++;
           this.dead.push(job);
-        } else job.nextAt = Date.now() + 1000 * 4 ** (job.attempts - 1);
+          if (this.dead.length > Math.min(200, maxHistory)) this.dead.splice(0, this.dead.length - Math.min(200, maxHistory));
+          this.opts.onDead?.(job);
+        } else job.nextAt = Date.now() + baseDelay * 4 ** (job.attempts - 1);
       }
     }
     this.running = false;

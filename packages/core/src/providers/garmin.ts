@@ -9,10 +9,13 @@
  *    payloads au format réel pour que la démo tourne sans clés.
  */
 import type { Activity, ActivityStats, SleepSegment, SleepSession, SleepStage } from '../types';
+import { trimp } from '../scoring/common';
 import { round, toISODate, type Rng } from '../util';
 import { simulateHypnogram, type SimDay } from './sim';
 import { emptyBatch, type DataProviderAdapter } from './types';
 import { normalizeGarminPersonal, type GarminPersonalPayload } from './garmin-personal';
+
+export { trimp };
 
 // ── Formats natifs (sous-ensemble des champs utilisés) ──
 
@@ -121,16 +124,19 @@ export const garminAdapter: DataProviderAdapter<GarminPush | GarminPersonalPaylo
     const push = payload as GarminPush;
     const { operatorId, device } = ctx;
     const out = emptyBatch();
-    const hrvByDate = new Map((push.hrv ?? []).map((h) => [h.calendarDate, h.lastNightAvg]));
+    const hrvByDate = new Map((push.hrv ?? []).filter((h) => typeof h.lastNightAvg === 'number' && Number.isFinite(h.lastNightAvg)).map((h) => [h.calendarDate, h.lastNightAvg]));
     const bbByDate = new Map(
       (push.stressDetails ?? []).map((s) => {
-        const v = Object.values(s.timeOffsetBodyBatteryValues ?? {}).filter((x) => typeof x === 'number');
-        return [s.calendarDate, v.length ? { high: Math.max(...v), low: Math.min(...v) } : undefined];
+        const v = Object.values(s.timeOffsetBodyBatteryValues ?? {}).filter((x) => typeof x === 'number' && Number.isFinite(x));
+        return [s.calendarDate, v.length ? { high: Math.max(...v), low: Math.min(...v) } : undefined] as const;
       }),
     );
-    const rhrByDate = new Map((push.dailies ?? []).map((d) => [d.calendarDate, d.restingHeartRateInBeatsPerMinute]));
+    const rhrByDate = new Map((push.dailies ?? []).filter((d) => typeof d.restingHeartRateInBeatsPerMinute === 'number').map((d) => [d.calendarDate, d.restingHeartRateInBeatsPerMinute]));
+    const sleepDates = new Set<string>();
+    const dailyDates = new Set<string>();
 
     for (const s of push.sleeps ?? []) {
+      sleepDates.add(s.calendarDate);
       const segments: SleepSegment[] = [];
       for (const [stage, ranges] of Object.entries(s.sleepLevelsMap ?? {}) as Array<[SleepStage, GarminTimeRange[]]>) {
         for (const r of ranges ?? []) segments.push({ stage, start: iso(r.startTimeInSeconds), end: iso(r.endTimeInSeconds) });
@@ -157,7 +163,14 @@ export const garminAdapter: DataProviderAdapter<GarminPush | GarminPersonalPaylo
       };
       out.sleeps.push(session);
     }
+    // Webhooks séparés : `hrv` (ou `dailies` avec FC repos) arrivé sans `sleeps` dans le même lot
+    for (const [date, avgHrv] of hrvByDate) {
+      if (!sleepDates.has(date)) {
+        out.sleepPatches!.push({ operatorId, date, provider: 'garmin', deviceId: device.id, avgHrv });
+      }
+    }
     for (const d of push.dailies ?? []) {
+      dailyDates.add(d.calendarDate);
       const bb = bbByDate.get(d.calendarDate);
       out.dailies.push({
         operatorId,
@@ -173,6 +186,12 @@ export const garminAdapter: DataProviderAdapter<GarminPush | GarminPersonalPaylo
         deviceId: device.id,
         origin: 'auto',
       });
+    }
+    // Webhooks séparés : `stressDetails` arrivé sans `dailies` dans le même lot
+    for (const [date, bb] of bbByDate) {
+      if (bb && !dailyDates.has(date)) {
+        out.dailyPatches!.push({ operatorId, date, provider: 'garmin', deviceId: device.id, bodyBatteryHigh: bb.high, bodyBatteryLow: bb.low });
+      }
     }
     for (const a of push.activities ?? []) {
       const type = GARMIN_ACTIVITY_MAP[a.activityType] ?? 'other';
@@ -215,12 +234,6 @@ function pushStats(a: GarminActivity): ActivityStats {
   };
   for (const k of Object.keys(st) as Array<keyof ActivityStats>) if (st[k] === undefined) delete st[k];
   return st;
-}
-
-/** Charge d'entraînement simplifiée (TRIMP de Banister, FCmax 190 / FCrepos 55 par défaut). */
-export function trimp(durationMin: number, avgHr: number, hrRest = 55, hrMax = 190) {
-  const x = Math.max(0, Math.min(1, (avgHr - hrRest) / (hrMax - hrRest)));
-  return round(durationMin * x * 0.64 * Math.exp(1.92 * x));
 }
 
 const ACTIVITY_TO_GARMIN: Record<Activity['type'], string> = {

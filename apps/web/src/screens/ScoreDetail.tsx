@@ -34,9 +34,20 @@ export function ScoreDetail({
   embedded?: boolean;
 }) {
   const [d, setD] = useState<Detail | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [local, setLocal] = useState(0);
   useEffect(() => {
-    api.score(opId, scoreKey).then(setD);
+    setError(null);
+    api
+      .score(opId, scoreKey)
+      .then((res) => {
+        setError(null);
+        setD(res);
+      })
+      .catch((e) => {
+        setD(null);
+        setError((e as Error).message || 'Impossible de charger ce score');
+      });
   }, [api, opId, scoreKey, rev, local]);
   const changed = () => {
     setLocal((x) => x + 1);
@@ -44,7 +55,25 @@ export function ScoreDetail({
   };
   const histProps = { api, opId, rev: rev + local, onChanged: changed, onAddMeal, onAddDrink };
 
-  if (!d) return <div className={embedded ? '' : 'screen sub'} />;
+  if (error) {
+    return (
+      <div className={embedded ? '' : 'screen sub'}>
+        <div className={embedded ? '' : 'page'}>
+          {!embedded && (
+            <button className="back" onClick={onBack}>
+              <ChevronLeft size={20} aria-hidden /> {backLabel}
+            </button>
+          )}
+          <div className="card">
+            <strong className="card-title">Accès indisponible</strong>
+            <p className="muted" style={{ fontSize: 14 }}>{error}</p>
+            <button className="btn sm secondary" onClick={() => setLocal((x) => x + 1)}>Réessayer</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (!d) return <div className={embedded ? '' : 'screen sub'} aria-busy="true" />;
   const t = d.today;
   const data = d.history.map((h) => ({ date: h.date, v: h.value, label: new Date(`${h.date}T12:00:00`).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) }));
   const vals = d.history.map((h) => h.value).filter((v): v is number => v !== null);

@@ -78,8 +78,8 @@ interface Deps {
   store: DataStore;
   vault: Vault;
   guard: Guard;
-  /** À appeler après toute modification du store (révision + enregistrement). */
-  changed: () => void;
+  /** À appeler après toute modification du store (révision + SSE + enregistrement). */
+  changed: (operatorId?: string) => void;
   fetch?: typeof fetch;
   log?: (msg: string) => void;
 }
@@ -168,43 +168,47 @@ export function registerGarminEnterprise(app: FastifyInstance, cfg: GarminConfig
     if (!d) return;
     d.active = false;
     store.events.push({ id: uid('evt'), operatorId: d.operatorId, at: new Date().toISOString(), kind: 'note', title: `Montre Garmin déconnectée (${reason}) · historique conservé`, addedBy: { role: 'system' } });
-    changed();
+    changed(d.operatorId);
   }
 
   // ── Traitement des notifications (file avec reprise) ──
-  const queue = new RetryQueue(async (job) => {
-    const { type, garminUserId, entries } = job.payload as { type: string; garminUserId: string; entries: Array<Record<string, unknown>> };
-    if (DEREG_KEYS.includes(type)) {
-      await vault.delete(tokenKey(garminUserId));
-      stopDevice(garminUserId, 'depuis Garmin Connect');
-      return;
-    }
-    if (PERM_KEYS.includes(type)) {
-      const t = vault.get<GarminTokens>(tokenKey(garminUserId));
-      const perms = (entries.at(-1)?.permissions as string[] | undefined) ?? [];
-      if (t) await vault.set(tokenKey(garminUserId), { ...t, permissions: perms });
-      log(`Garmin : autorisations de ${garminUserId} → ${perms.join(', ') || 'aucune'}`);
-      return;
-    }
-    const device = deviceFor(garminUserId);
-    if (!device) return log(`Garmin : ${type} reçu pour un utilisateur inconnu ou déconnecté, ignoré`);
-    const items: Array<Record<string, unknown>> = [];
-    for (const e of entries) {
-      if (typeof e.callbackURL === 'string') {
-        // Ping : on rappelle Garmin, uniquement sur son domaine API (pas de requête vers une adresse arbitraire)
-        const url = new URL(e.callbackURL);
-        if (url.origin !== new URL(cfg.apiBase).origin) throw new Error(`callbackURL hors du domaine Garmin : ${url.origin}`);
-        const t = await validToken(garminUserId);
-        const r = await f(url, { headers: { authorization: `Bearer ${t.accessToken}`, accept: 'application/json' } });
-        if (!r.ok) throw new Error(`Rappel Garmin ${type} : HTTP ${r.status}`);
-        const data = (await r.json()) as unknown;
-        items.push(...(Array.isArray(data) ? data : ((data as Record<string, unknown[]>)[type] ?? [])) as Array<Record<string, unknown>>);
-      } else items.push(e);
-    }
-    if (!items.length) return;
-    ingest(store, device.id, 'push', { [type]: items });
-    changed();
-  });
+  const queue = new RetryQueue(
+    async (job) => {
+      const { type, garminUserId, entries } = job.payload as { type: string; garminUserId: string; entries: Array<Record<string, unknown>> };
+      if (DEREG_KEYS.includes(type)) {
+        await vault.delete(tokenKey(garminUserId));
+        stopDevice(garminUserId, 'depuis Garmin Connect');
+        return;
+      }
+      if (PERM_KEYS.includes(type)) {
+        const t = vault.get<GarminTokens>(tokenKey(garminUserId));
+        const perms = (entries.at(-1)?.permissions as string[] | undefined) ?? [];
+        if (t) await vault.set(tokenKey(garminUserId), { ...t, permissions: perms });
+        log(`Garmin : autorisations de ${garminUserId} → ${perms.join(', ') || 'aucune'}`);
+        return;
+      }
+      const device = deviceFor(garminUserId);
+      if (!device) return log(`Garmin : ${type} reçu pour un utilisateur inconnu ou déconnecté, ignoré`);
+      const items: Array<Record<string, unknown>> = [];
+      for (const e of entries) {
+        if (typeof e.callbackURL === 'string') {
+          // Ping : on rappelle Garmin, uniquement sur son domaine API (pas de requête vers une adresse arbitraire)
+          const url = new URL(e.callbackURL);
+          if (url.origin !== new URL(cfg.apiBase).origin) throw new Error(`callbackURL hors du domaine Garmin : ${url.origin}`);
+          const t = await validToken(garminUserId);
+          const r = await f(url, { headers: { authorization: `Bearer ${t.accessToken}`, accept: 'application/json' } });
+          if (!r.ok) throw new Error(`Rappel Garmin ${type} : HTTP ${r.status}`);
+          const data = (await r.json()) as unknown;
+          items.push(...(Array.isArray(data) ? data : ((data as Record<string, unknown[]>)[type] ?? [])) as Array<Record<string, unknown>>);
+        } else items.push(e);
+      }
+      if (!items.length) return;
+      ingest(store, device.id, 'push', { [type]: items });
+      changed(device.operatorId);
+    },
+    5,
+    { onDead: (job) => log(`Garmin : échec définitif du job ${job.id} (${job.kind}) · ${job.lastError ?? 'erreur inconnue'}`) },
+  );
 
   // ── 1. Lancer la connexion ──
   app.post<{ Params: { id: string } }>('/api/operators/:id/garmin/connect', async (req, reply) => {
@@ -261,7 +265,7 @@ export function registerGarminEnterprise(app: FastifyInstance, cfg: GarminConfig
         store.events.push({ id: uid('evt'), operatorId: p.operatorId, at: now.toISOString(), kind: 'device_paired', title: 'Montre Garmin connectée · les données arrivent à chaque synchro de la montre', addedBy: { role: 'operator', userId: p.operatorId } });
       }
       store.audit.push({ id: uid('aud'), at: now.toISOString(), actorId: p.operatorId, actorRole: 'operator', operatorId: p.operatorId, action: 'garmin.connect', summary: `Compte Garmin connecté (autorisations : ${permissions.join(', ') || 'non communiquées'})` });
-      changed();
+      changed(p.operatorId);
       requestBackfill(tokens).catch(() => undefined);
       return back('connected');
     } catch (e) {
@@ -292,24 +296,27 @@ export function registerGarminEnterprise(app: FastifyInstance, cfg: GarminConfig
     return reply.code(200).send({ accepted });
   });
 
-  // ── 4. Déconnexion depuis l'app ──
-  app.delete<{ Params: { id: string } }>('/api/operators/:id/garmin', async (req, reply) => {
-    if (!guard(req, reply, req.params.id, 'profile:write', 'Déconnexion Garmin')) return;
-    const devices = store.devices.filter((d) => d.operatorId === req.params.id && d.link === 'garmin_health' && d.active && d.externalId);
-    for (const d of devices) {
+  async function purgeExternalIds(garminUserIds: string[]) {
+    for (const gid of garminUserIds) {
       try {
-        const t = await validToken(d.externalId!);
-        // Obligatoire quand l'app propose sa propre déconnexion : Garmin cesse d'envoyer les données
+        const t = await validToken(gid);
         await api(t.accessToken, '/wellness-api/rest/user/registration', { method: 'DELETE' });
       } catch (e) {
         log(`Garmin : désinscription distante impossible · ${(e as Error).message}`);
       }
-      await vault.delete(tokenKey(d.externalId!));
-      stopDevice(d.externalId!, "depuis l'app");
+      await vault.delete(tokenKey(gid));
     }
+  }
+
+  // ── 4. Déconnexion depuis l'app ──
+  app.delete<{ Params: { id: string } }>('/api/operators/:id/garmin', async (req, reply) => {
+    if (!guard(req, reply, req.params.id, 'profile:write', 'Déconnexion Garmin')) return;
+    const devices = store.devices.filter((d) => d.operatorId === req.params.id && d.link === 'garmin_health' && d.active && d.externalId);
+    await purgeExternalIds(devices.map((d) => d.externalId!));
+    for (const d of devices) stopDevice(d.externalId!, "depuis l'app");
     return { disconnected: devices.length };
   });
 
   log(`Garmin entreprise activé · URL de retour OAuth : ${redirectUri} · URL des notifications : ${cfg.publicUrl}/api/garmin/webhooks/<GARMIN_WEBHOOK_TOKEN>`);
-  return { queue, validToken, pending };
+  return { queue, validToken, pending, purgeExternalIds };
 }

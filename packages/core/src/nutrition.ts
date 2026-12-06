@@ -30,6 +30,24 @@ export const FOOD_DB: Record<string, Omit<MealItem, 'id' | 'portion' | 'confiden
   cheese: { name: 'Fromage blanc', emoji: '🧀', base: { proteinG: 14, carbsG: 7, fatG: 6, kcal: 135 }, glycemicIndex: 30 },
   quinoa: { name: 'Quinoa', emoji: '🍲', base: { proteinG: 8, carbsG: 39, fatG: 4, kcal: 220 }, glycemicIndex: 53 },
   dates: { name: 'Dattes', emoji: '🌴', base: { proteinG: 1, carbsG: 36, fatG: 0, kcal: 140 }, glycemicIndex: 62 },
+  // Complément CIQUAL courant (sport & quotidien)
+  avocado: { name: 'Avocat', emoji: '🥑', base: { proteinG: 2, carbsG: 2, fatG: 15, kcal: 160 }, glycemicIndex: 10 },
+  olive_oil: { name: "Huile d'olive", emoji: '🫒', base: { proteinG: 0, carbsG: 0, fatG: 10, kcal: 90 }, glycemicIndex: 0 },
+  turkey: { name: 'Escalope de dinde', emoji: '🍗', base: { proteinG: 36, carbsG: 0, fatG: 3, kcal: 170 }, glycemicIndex: 0 },
+  ham: { name: 'Jambon blanc', emoji: '🍖', base: { proteinG: 19, carbsG: 1, fatG: 3, kcal: 105 }, glycemicIndex: 0 },
+  shrimp: { name: 'Crevettes', emoji: '🦐', base: { proteinG: 24, carbsG: 0, fatG: 1, kcal: 105 }, glycemicIndex: 0 },
+  tofu: { name: 'Tofu nature', emoji: '🧈', base: { proteinG: 15, carbsG: 2, fatG: 8, kcal: 145 }, glycemicIndex: 15 },
+  greek_yogurt: { name: 'Yaourt grec', emoji: '🥛', base: { proteinG: 11, carbsG: 6, fatG: 8, kcal: 140 }, glycemicIndex: 35 },
+  peanut_butter: { name: 'Beurre de cacahuète', emoji: '🥜', base: { proteinG: 8, carbsG: 5, fatG: 15, kcal: 185 }, glycemicIndex: 15 },
+  green_beans: { name: 'Haricots verts', emoji: '🫛', base: { proteinG: 3, carbsG: 7, fatG: 0, kcal: 45 }, glycemicIndex: 15 },
+  courgette: { name: 'Courgettes', emoji: '🥒', base: { proteinG: 2, carbsG: 4, fatG: 0, kcal: 30 }, glycemicIndex: 15 },
+  tomato: { name: 'Tomates', emoji: '🍅', base: { proteinG: 1, carbsG: 5, fatG: 0, kcal: 28 }, glycemicIndex: 15 },
+  potato: { name: 'Pommes de terre', emoji: '🥔', base: { proteinG: 4, carbsG: 34, fatG: 0, kcal: 155 }, glycemicIndex: 70 },
+  chickpeas: { name: 'Pois chiches', emoji: '🫘', base: { proteinG: 13, carbsG: 32, fatG: 4, kcal: 225 }, glycemicIndex: 28 },
+  dark_chocolate: { name: 'Chocolat noir 70 %', emoji: '🍫', base: { proteinG: 2, carbsG: 7, fatG: 9, kcal: 115 }, glycemicIndex: 25 },
+  orange: { name: 'Orange', emoji: '🍊', base: { proteinG: 1, carbsG: 15, fatG: 0, kcal: 68 }, glycemicIndex: 42 },
+  berries: { name: 'Fruits rouges', emoji: '🫐', base: { proteinG: 1, carbsG: 12, fatG: 0, kcal: 55 }, glycemicIndex: 25 },
+  bread_white: { name: 'Baguette', emoji: '🥖', base: { proteinG: 6, carbsG: 40, fatG: 1, kcal: 195 }, glycemicIndex: 78 },
 };
 
 export type FoodKey = keyof typeof FOOD_DB;

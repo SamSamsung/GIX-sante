@@ -12,8 +12,10 @@ export interface StoreAdapter {
   save(store: DataStore): Promise<void>;
 }
 
-/** Adaptateur de référence : un fichier JSON (écriture atomique). Activé par GIX_DATA_FILE. */
+/** Adaptateur de référence : un fichier JSON (écriture atomique sérialisée). Activé par GIX_DATA_FILE. */
 export class JsonFileStore implements StoreAdapter {
+  private chain: Promise<void> = Promise.resolve();
+  private seq = 0;
   constructor(private path: string) {}
   async load() {
     try {
@@ -23,10 +25,15 @@ export class JsonFileStore implements StoreAdapter {
       return null;
     }
   }
-  async save(store: DataStore) {
-    const tmp = `${this.path}.tmp`;
-    await writeFile(tmp, JSON.stringify(store));
-    await rename(tmp, this.path);
+  save(store: DataStore) {
+    const snapshot = JSON.stringify(store);
+    const run = async () => {
+      const tmp = `${this.path}.${process.pid}.${++this.seq}.tmp`;
+      await writeFile(tmp, snapshot, { mode: 0o600 });
+      await rename(tmp, this.path);
+    };
+    this.chain = this.chain.catch(() => undefined).then(run);
+    return this.chain;
   }
 }
 

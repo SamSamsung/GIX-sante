@@ -5,7 +5,9 @@
  *  - chief    : (v2) tendances agrégées/anonymisées de son équipe, jamais de donnée individuelle.
  */
 import type { DataStore } from './store';
-import type { Role } from './types';
+import type { Consent, ConsentScope, Role, ScoreKey } from './types';
+
+export const ALL_CONSENT_SCOPES: ConsentScope[] = ['sleep', 'activity', 'heart', 'nutrition', 'glucose', 'pain', 'injuries'];
 
 export type Permission =
   | 'dashboard:read'
@@ -39,7 +41,22 @@ export interface Actor {
   role: Role;
 }
 
-export type AccessDecision = { ok: true; audit: boolean } | { ok: false; status: 401 | 403 | 404; reason: string };
+export type AccessDecision = { ok: true; audit: boolean; scope?: ConsentScope[] } | { ok: false; status: 401 | 403 | 404; reason: string };
+
+/** Consentement actif d'un opérateur pour un médecin donné. */
+export function activeConsent(store: DataStore, operatorId: string, docId: string): Consent | undefined {
+  return store.consents.find((c) => c.operatorId === operatorId && c.docId === docId && !c.revokedAt);
+}
+
+/** Vérifie si un périmètre de consentement autorise la lecture d'un score. */
+export function scopeAllowsScore(scope: ConsentScope[] | undefined, key: ScoreKey): boolean {
+  if (!scope) return true;
+  if (key === 'sommeil') return scope.includes('sleep');
+  if (key === 'forme') return scope.includes('activity') || scope.includes('heart');
+  if (key === 'douleur') return scope.includes('pain') || scope.includes('injuries');
+  if (key === 'nutrition') return scope.includes('nutrition');
+  return scope.length > 0;
+}
 
 export function canAccessOperator(store: DataStore, actor: Actor, operatorId: string, perm: Permission): AccessDecision {
   if (!ROLE_PERMISSIONS[actor.role].includes(perm)) return { ok: false, status: 403, reason: `Le rôle ${actor.role} n'a pas la permission ${perm}` };
@@ -47,9 +64,9 @@ export function canAccessOperator(store: DataStore, actor: Actor, operatorId: st
   if (actor.role === 'doc') {
     const profile = store.profiles.find((p) => p.userId === operatorId);
     if (!profile || profile.docId !== actor.userId) return { ok: false, status: 404, reason: 'Opérateur non rattaché' };
-    const consent = store.consents.find((c) => c.operatorId === operatorId && c.docId === actor.userId && !c.revokedAt);
+    const consent = activeConsent(store, operatorId, actor.userId);
     if (!consent) return { ok: false, status: 403, reason: 'Consentement absent ou révoqué' };
-    return { ok: true, audit: true };
+    return { ok: true, audit: true, scope: consent.scope };
   }
   // chief : jamais d'accès individuel
   return { ok: false, status: 403, reason: 'Le rôle chef ne voit que des tendances agrégées' };

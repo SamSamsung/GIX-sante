@@ -19,7 +19,7 @@ import type {
   TimelineEvent,
   WidgetPref,
 } from './types';
-import { addDays, hoursSince, round } from './util';
+import { addDays, hoursSince, localHour, round } from './util';
 import { computeReminders, type Reminder } from './reminders';
 import { GOALS } from './goals';
 
@@ -173,25 +173,27 @@ export function buildDashboard(store: DataStore, operatorId: string, now = new D
     const inRange = pts.filter((p) => p.v >= 0.7 && p.v <= 1.1).length;
     glucose = { mode: 'cgm', unit: 'g/L', target: [0.7, 1.1], points: pts, meals: mealPins(meals), last: pts.at(-1)?.v, timeInRange: pts.length ? Math.round((100 * inRange) / pts.length) : undefined };
   } else {
-    const nowH = day === ctx.today ? now.getHours() + now.getMinutes() / 60 : 24;
+    const nowH = day === ctx.today ? localHour(now, ctx.profile.timeZone) : 24;
     const pts = estimatedGlycemicCurve(day, meals, nowH);
     const peak = pts.reduce<'low' | 'moderate' | 'high' | null>((a, p) => (p.level === 'high' || a === 'high' ? 'high' : p.level === 'moderate' || a === 'moderate' ? 'moderate' : 'low'), null);
     const top = pts.reduce<(typeof pts)[number] | undefined>((a, p) => (!a || p.v > a.v ? p : a), undefined);
     glucose = { mode: 'estimated', points: pts, meals: mealPins(meals), peakLevel: meals.length ? peak : null, peakAt: meals.length ? top?.t : undefined, peakValue: meals.length ? top?.v : undefined, peakForecast: meals.length ? !!top?.forecast : undefined, smoothness: glucoseSmoothness(pts.map((p) => p.v)), zones: { low: 0.7, high: 1.4 } };
   }
 
-  // Sommeil
+  // Sommeil (ignorer un support VFC seul de durée nulle)
   const sess = ctx.sleeps.get(day);
-  const sleep = sess
-    ? {
-        session: sess,
-        segments: sess.segments,
-        asleepMin: sess.totals.deep + sess.totals.light + sess.totals.rem,
-        score: cur.sommeil.value,
-        origin: sess.origin,
-        provisional: cur.sommeil.provisional,
-      }
-    : null;
+  const asleepMin = sess ? sess.totals.deep + sess.totals.light + sess.totals.rem : 0;
+  const sleep =
+    sess && asleepMin > 0
+      ? {
+          session: sess,
+          segments: sess.segments,
+          asleepMin,
+          score: cur.sommeil.value,
+          origin: sess.origin,
+          provisional: cur.sommeil.provisional,
+        }
+      : null;
 
   // Apports
   const t = ctx.targets;
@@ -241,7 +243,7 @@ export function buildDashboard(store: DataStore, operatorId: string, now = new D
     checkin: { doneToday: lastCheckin?.date === day, lastAt: lastCheckin?.at ?? null },
     pendingSession,
     drinks: ctx.profile.drinks,
-    reminders: computeReminders(store, operatorId, now),
+    reminders: computeReminders(store, operatorId, now, ctx),
     goal: { type: ctx.profile.goal.type, label: GOALS[ctx.profile.goal.type].label },
     glucose,
     sleep,

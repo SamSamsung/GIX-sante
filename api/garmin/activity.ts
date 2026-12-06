@@ -3,14 +3,12 @@
  * GET /api/garmin/activity?operatorId=op_zev&activityId=123 → réponse Garmin brute (rien n'est stocké côté serveur).
  */
 import { fetchGarminActivityDetails, garminKeyEnvName, GarminPersonalError } from '../_lib/garmin-personal-client';
-
-type Req = { method?: string; query?: Record<string, string | string[] | undefined> };
-type Res = { status: (code: number) => Res; json: (body: unknown) => void; setHeader: (k: string, v: string) => void };
+import { guardVercel, type VercelReq, type VercelRes } from '../_lib/guard';
 
 const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);
 
-export default async function handler(req: Req, res: Res) {
-  res.setHeader('cache-control', 'no-store');
+export default async function handler(req: VercelReq, res: VercelRes) {
+  if (!guardVercel(req, res, { maxPerMin: 30, scope: 'garmin:activity' })) return;
   if (req.method !== 'GET') return res.status(405).json({ error: 'method_not_allowed' });
   const operatorId = one(req.query?.operatorId) ?? '';
   const activityId = one(req.query?.activityId) ?? '';

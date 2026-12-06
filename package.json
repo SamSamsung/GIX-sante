@@ -15,6 +15,7 @@
     "build:demo": "npm run build:demo --workspace @gix/web",
     "typecheck": "tsc -p packages/core && tsc -p packages/ai && tsc -p apps/api && tsc -p apps/web",
     "test": "npm test --workspace @gix/core",
+    "test:api": "npm test --workspace @gix/api",
     "test:garmin": "npm run test:garmin --workspace @gix/api"
   },
   "dependencies": {

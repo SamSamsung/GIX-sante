@@ -3,10 +3,10 @@
  * jamais culpabilisants. Calculés à la volée ; affichés dans l'app et, si l'opérateur l'autorise,
  * envoyés en notification locale par la PWA (le push serveur viendra avec l'hébergement HDS).
  */
-import { buildContext } from './context';
+import { buildContext, type OpContext } from './context';
 import { estimateHydration } from './hydration';
 import type { DataStore } from './store';
-import { addDays, hoursSince, toISODate } from './util';
+import { addDays, hoursSince, localHour, toISODate } from './util';
 import { findExercise } from './rehab';
 
 export type ReminderKind = 'checkup_soon' | 'sync_48h' | 'post_session' | 'rehab_today' | 'checkup_tomorrow' | 'hydration' | 'meal_photo';
@@ -30,13 +30,14 @@ const PRIORITY: Record<ReminderKind, number> = {
   meal_photo: 4,
 };
 
-const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+const fmtTime = (iso: string, timeZone?: string) =>
+  new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', ...(timeZone ? { timeZone } : {}) });
 
-export function computeReminders(store: DataStore, operatorId: string, now = new Date()): Reminder[] {
-  const ctx = buildContext(store, operatorId, now);
-  const { notifications } = ctx.profile;
+export function computeReminders(store: DataStore, operatorId: string, now = new Date(), existingCtx?: OpContext): Reminder[] {
+  const ctx = existingCtx ?? buildContext(store, operatorId, now);
+  const { notifications, timeZone } = ctx.profile;
   if (!notifications.enabled || notifications.maxPerDay <= 0) return [];
-  const h = now.getHours() + now.getMinutes() / 60;
+  const h = localHour(now, timeZone);
   if (h < 7 || h >= 22) return []; // jamais la nuit
   const today = ctx.today;
   const out: Reminder[] = [];
@@ -46,8 +47,8 @@ export function computeReminders(store: DataStore, operatorId: string, now = new
   // Rendez-vous : la veille (à partir de 18 h) et dans l'heure
   for (const c of store.calendar.filter((x) => x.operatorId === operatorId && (x.kind === 'checkup' || x.kind === 'staff'))) {
     const mins = (new Date(c.start).getTime() - now.getTime()) / 60_000;
-    if (mins > 0 && mins <= 60) add('checkup_soon', c.id, `${c.title} à ${fmtTime(c.start)}`, c.location ? `Rendez-vous : ${c.location}.` : 'C’est dans moins d’une heure.', 'agenda');
-    else if (toISODate(new Date(c.start)) === addDays(today, 1) && h >= 18) add('checkup_tomorrow', c.id, `Demain ${fmtTime(c.start)} : ${c.title}`, 'Pense à le garder en tête.', 'agenda');
+    if (mins > 0 && mins <= 60) add('checkup_soon', c.id, `${c.title} à ${fmtTime(c.start, timeZone)}`, c.location ? `Rendez-vous : ${c.location}.` : 'C’est dans moins d’une heure.', 'agenda');
+    else if (toISODate(new Date(c.start), timeZone) === addDays(today, 1) && h >= 18) add('checkup_tomorrow', c.id, `Demain ${fmtTime(c.start, timeZone)} : ${c.title}`, 'Pense à le garder en tête.', 'agenda');
   }
 
   // Montre muette depuis 48 h

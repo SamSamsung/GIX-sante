@@ -1,4 +1,24 @@
-import type { Activity, DailyMetrics, Device, GlucoseTrace, ProviderId, SleepSession } from '../types';
+import type { Activity, DailyMetrics, Device, GlucoseTrace, ISODate, ProviderId, SleepSession } from '../types';
+
+/** Mise à jour partielle d'une nuit (ex. webhook Garmin `hrv` reçu séparément de `sleeps`). */
+export interface SleepPatch {
+  operatorId: string;
+  date: ISODate;
+  provider: ProviderId;
+  deviceId?: string;
+  avgHrv?: number;
+  restingHr?: number;
+}
+
+/** Mise à jour partielle d'une journée (ex. webhook Garmin `stressDetails` reçu séparément de `dailies`). */
+export interface DailyPatch {
+  operatorId: string;
+  date: ISODate;
+  provider: ProviderId;
+  deviceId?: string;
+  bodyBatteryHigh?: number;
+  bodyBatteryLow?: number;
+}
 
 /** Lot de données converti au format interne par un adaptateur. */
 export interface NormalizedBatch {
@@ -6,9 +26,11 @@ export interface NormalizedBatch {
   dailies: DailyMetrics[];
   activities: Activity[];
   glucose: GlucoseTrace[];
+  sleepPatches?: SleepPatch[];
+  dailyPatches?: DailyPatch[];
 }
 
-export const emptyBatch = (): NormalizedBatch => ({ sleeps: [], dailies: [], activities: [], glucose: [] });
+export const emptyBatch = (): NormalizedBatch => ({ sleeps: [], dailies: [], activities: [], glucose: [], sleepPatches: [], dailyPatches: [] });
 
 export interface ProviderContext {
   operatorId: string;

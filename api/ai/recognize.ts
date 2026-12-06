@@ -3,13 +3,13 @@
  * La clé ANTHROPIC_API_KEY se règle dans Vercel → Settings → Environment Variables.
  */
 import { handleAi } from '../../packages/ai/src/index';
+import { guardVercel, parseJsonBody, type VercelReq, type VercelRes } from '../_lib/guard';
 
-type Req = { method?: string; body?: unknown };
-type Res = { status: (code: number) => Res; json: (body: unknown) => void; setHeader: (k: string, v: string) => void };
-
-export default async function handler(req: Req, res: Res) {
-  res.setHeader('cache-control', 'no-store');
+export default async function handler(req: VercelReq, res: VercelRes) {
+  if (!guardVercel(req, res, { maxPerMin: 20, scope: 'ai:recognize' })) return;
   if (req.method !== 'POST') return res.status(405).json({ error: 'method_not_allowed' });
-  const out = await handleAi('recognize', typeof req.body === 'string' ? JSON.parse(req.body) : req.body);
+  const parsed = parseJsonBody(req.body);
+  if (!parsed.ok) return res.status(400).json({ error: 'bad_request', message: 'Corps JSON invalide' });
+  const out = await handleAi('recognize', parsed.value);
   res.status(out.status).json(out.json);
 }

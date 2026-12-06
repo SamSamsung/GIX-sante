@@ -30,6 +30,7 @@ const BADGE_ICON = { flame: Flame, beef: Award, moon: Moon } as Record<string, t
 
 export function Dashboard({ api, opId, onOpenScore, onSwitchProfile, onPhoto, onTab, rev }: Props) {
   const [d, setD] = useState<DashboardDTO | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [checkMood, setCheckMood] = useState<Mood | null>(null);
   const [drinkOpen, setDrinkOpen] = useState(false);
   const [sessionOpen, setSessionOpen] = useState(false);
@@ -38,7 +39,17 @@ export function Dashboard({ api, opId, onOpenScore, onSwitchProfile, onPhoto, on
   const [toast, setToast] = useState<{ text: string; undo?: () => void } | null>(null);
   const [bump, setBump] = useState(false);
 
-  const load = useCallback(() => api.dashboard(opId).then(setD), [api, opId]);
+  const load = useCallback(
+    () =>
+      api
+        .dashboard(opId)
+        .then((next) => {
+          setError(null);
+          setD(next);
+        })
+        .catch((e) => setError((e as Error).message || 'Impossible de charger le tableau de bord')),
+    [api, opId],
+  );
   useEffect(() => {
     setThemeColor('#F5F7F5');
     load();
@@ -90,6 +101,19 @@ export function Dashboard({ api, opId, onOpenScore, onSwitchProfile, onPhoto, on
   };
 
   if (!d) {
+    if (error) {
+      return (
+        <div className="screen">
+          <main className="page" style={{ paddingTop: 48 }}>
+            <div className="card">
+              <strong className="card-title">Impossible de charger tes données</strong>
+              <p className="muted" style={{ fontSize: 14 }}>{error}</p>
+              <button className="btn primary" onClick={load}>Réessayer</button>
+            </div>
+          </main>
+        </div>
+      );
+    }
     return <div className="screen" aria-busy="true" />;
   }
 

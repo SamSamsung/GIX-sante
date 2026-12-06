@@ -45,6 +45,8 @@ export function decrypt(key: Buffer, box: string): string {
 /** Coffre chiffré : chaque valeur est chiffrée individuellement, les clés (identifiants) sont hachées. */
 export class EncryptedVault implements Vault {
   private boxes: Record<string, string> = {};
+  private writeChain: Promise<void> = Promise.resolve();
+  private seq = 0;
   constructor(
     private key: Buffer,
     private file?: string,
@@ -72,11 +74,17 @@ export class EncryptedVault implements Vault {
     delete this.boxes[this.id(k)];
     await this.flush();
   }
-  private async flush() {
-    if (!this.file) return;
-    const tmp = `${this.file}.tmp`;
-    await writeFile(tmp, JSON.stringify(this.boxes), { mode: 0o600 });
-    await rename(tmp, this.file);
+  private flush() {
+    if (!this.file) return Promise.resolve();
+    const file = this.file;
+    const snapshot = JSON.stringify(this.boxes);
+    const run = async () => {
+      const tmp = `${file}.${process.pid}.${++this.seq}.tmp`;
+      await writeFile(tmp, snapshot, { mode: 0o600 });
+      await rename(tmp, file);
+    };
+    this.writeChain = this.writeChain.catch(() => undefined).then(run);
+    return this.writeChain;
   }
 }
 

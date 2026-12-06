@@ -8,7 +8,7 @@ import { estimateHydration } from '../hydration';
 import { mealTotals } from '../nutrition';
 import { KCAL_WINDOW } from '../goals';
 import type { ISODate, ScoreKey, ScoreResult } from '../types';
-import { addDays, clamp, daysBetween, hoursSince, mean, round, sd } from '../util';
+import { addDays, clamp, daysBetween, hoursSince, localHour, mean, round, sd } from '../util';
 import { aggregate, freshnessFactor, type Component } from './common';
 
 export * from './common';
@@ -74,10 +74,10 @@ function watchProvisional(ctx: OpContext, date: ISODate) {
  * et la confiance baisse avec son âge. Au-delà, la composante est « manquante ».
  */
 export const CARRY_FORWARD_DAYS = 3;
-function recent<T>(map: Map<ISODate, T>, date: ISODate): { v: T; age: number } | null {
+function recent<T>(map: Map<ISODate, T>, date: ISODate, predicate?: (v: T) => boolean): { v: T; age: number } | null {
   for (let i = 0; i <= CARRY_FORWARD_DAYS; i++) {
     const v = map.get(addDays(date, -i));
-    if (v !== undefined) return { v, age: i };
+    if (v !== undefined && (!predicate || predicate(v))) return { v, age: i };
   }
   return null;
 }
@@ -96,14 +96,16 @@ function baseline(ctx: OpContext, date: ISODate, pick: (d: ISODate) => number | 
 /** Fraction de la journée alimentaire écoulée (7 h → 21 h), pour ne pas pénaliser le matin. */
 export function dayFraction(ctx: OpContext, date: ISODate) {
   if (date !== ctx.today) return 1;
-  const h = ctx.now.getHours() + ctx.now.getMinutes() / 60;
+  const h = localHour(ctx.now, ctx.profile.timeZone);
   return clamp((h - 7) / 14, 0.15, 1);
 }
 
 // ───────────────────────── SOMMEIL ─────────────────────────
 
+const hasSleepDuration = (s: { totals: { deep: number; light: number; rem: number } }) => s.totals.deep + s.totals.light + s.totals.rem > 0;
+
 export function scoreSommeil(ctx: OpContext, date: ISODate): ScoreResult {
-  const found = recent(ctx.sleeps, date);
+  const found = recent(ctx.sleeps, date, hasSleepDuration);
   const s = found?.v;
   const nap = found?.age === 0 ? ctx.naps.get(date) : undefined;
   const need = ctx.targets.sleepMin;
@@ -125,9 +127,8 @@ export function scoreSommeil(ctx: OpContext, date: ISODate): ScoreResult {
   const bedtimes: number[] = [];
   for (let i = 0; i < 7; i++) {
     const x = ctx.sleeps.get(addDays(date, -i));
-    if (!x) continue;
-    const d = new Date(x.start);
-    let h = d.getHours() + d.getMinutes() / 60;
+    if (!x || !hasSleepDuration(x)) continue;
+    let h = localHour(new Date(x.start), ctx.profile.timeZone);
     if (h < 12) h += 24;
     bedtimes.push(h * 60);
   }

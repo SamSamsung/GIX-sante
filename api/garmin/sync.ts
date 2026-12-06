@@ -5,14 +5,12 @@
  * La clé reste côté serveur : variable GARMIN_KEY_<ID> (ex. GARMIN_KEY_OP_ZEV) dans Vercel → Environment Variables.
  */
 import { fetchGarminPersonal, garminKeyEnvName, GarminPersonalError } from '../_lib/garmin-personal-client';
-
-type Req = { method?: string; query?: Record<string, string | string[] | undefined> };
-type Res = { status: (code: number) => Res; json: (body: unknown) => void; setHeader: (k: string, v: string) => void };
+import { guardVercel, type VercelReq, type VercelRes } from '../_lib/guard';
 
 const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);
 
-export default async function handler(req: Req, res: Res) {
-  res.setHeader('cache-control', 'no-store');
+export default async function handler(req: VercelReq, res: VercelRes) {
+  if (!guardVercel(req, res, { maxPerMin: 15, scope: 'garmin:sync' })) return;
   if (req.method !== 'GET') return res.status(405).json({ error: 'method_not_allowed' });
   const operatorId = one(req.query?.operatorId) ?? '';
   if (!/^[a-z0-9_]{1,40}$/i.test(operatorId)) return res.status(400).json({ error: 'operatorId invalide' });

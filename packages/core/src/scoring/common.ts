@@ -73,3 +73,22 @@ export function aggregate(
 
   return { key, value, confidence: { level, ratio, reason }, provisional: opts.provisional, factors };
 }
+
+/**
+ * Charge d'entraînement (TRIMP de Banister), personnalisée par sexe, FC repos et FC max.
+ * Facteurs Banister : homme k = 1,92 / 0,64 ; femme k = 1,67 / 0,86.
+ */
+export function trimp(
+  durationMin: number,
+  avgHr: number,
+  hrRestOrOpts: number | { hrRest?: number; hrMax?: number; sex?: 'M' | 'F' } = 55,
+  hrMaxArg = 190,
+) {
+  const opts = typeof hrRestOrOpts === 'number' ? { hrRest: hrRestOrOpts, hrMax: hrMaxArg, sex: 'M' as const } : hrRestOrOpts;
+  const hrRest = opts.hrRest ?? 55;
+  const hrMax = Math.max(hrRest + 30, opts.hrMax ?? 190);
+  const x = Math.max(0, Math.min(1, (avgHr - hrRest) / (hrMax - hrRest)));
+  const a = opts.sex === 'F' ? 0.86 : 0.64;
+  const b = opts.sex === 'F' ? 1.67 : 1.92;
+  return round(durationMin * x * a * Math.exp(b * x));
+}

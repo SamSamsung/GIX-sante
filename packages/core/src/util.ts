@@ -42,8 +42,36 @@ export const sd = (xs: number[]) => {
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
-/** Date locale → "YYYY-MM-DD". */
-export const toISODate = (d: Date): ISODate => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** Date locale → "YYYY-MM-DD" (avec fuseau horaire IANA optionnel). */
+export const toISODate = (d: Date, timeZone?: string): ISODate => {
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d);
+      const get = (t: string) => parts.find((p) => p.type === t)?.value;
+      const y = get('year'), m = get('month'), day = get('day');
+      if (y && m && day) return `${y}-${m}-${day}`;
+    } catch {
+      /* fuseau invalide : repli sur l'heure locale */
+    }
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
+/** Heure décimale dans le fuseau horaire de l'opérateur (0-24). */
+export const localHour = (d: Date, timeZone?: string): number => {
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d);
+      const h = Number(parts.find((p) => p.type === 'hour')?.value);
+      const m = Number(parts.find((p) => p.type === 'minute')?.value);
+      if (Number.isFinite(h) && Number.isFinite(m)) return (h % 24) + m / 60;
+    } catch {
+      /* repli sur l'heure locale */
+    }
+  }
+  return d.getHours() + d.getMinutes() / 60;
+};
+
 export const fromISODate = (s: ISODate): Date => {
   const [y, m, d] = s.split('-').map(Number);
   return new Date(y, m - 1, d);

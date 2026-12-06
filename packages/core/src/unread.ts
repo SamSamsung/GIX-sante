@@ -27,3 +27,14 @@ export function computeUnread(store: DataStore, operatorId: string) {
 /** Un élément est « nouveau » s'il vient de quelqu'un d'autre et date d'après la dernière visite. */
 export const isNew = (at: string | undefined, by: { role: string; userId?: string } | undefined, me: string, since: string | null | undefined) =>
   !!at && !!by && byOther(by, me) && at > (since ?? EPOCH);
+
+/** Nouveautés côté Doc : saisies récentes de l'opérateur (douleurs, blessures, exercices) depuis la dernière visite du médecin. */
+export function computeDocUnread(store: DataStore, docId: string, operatorId: string, now = new Date()): number {
+  const seenAt = store.docSeen?.[docId]?.[operatorId];
+  // Si le médecin n'a jamais encore ouvert la fiche dans cette session, on regarde les 24 dernières heures
+  const since = seenAt ?? new Date(now.getTime() - 24 * 3_600_000).toISOString();
+  const pains = store.checkins.filter((c) => c.operatorId === operatorId && c.addedBy?.role === 'operator' && c.pains.length > 0 && c.at > since).length;
+  const injuries = store.events.filter((e) => e.operatorId === operatorId && e.kind === 'injury_added' && e.addedBy.role === 'operator' && e.at > since).length;
+  const rehab = store.completions.filter((c) => c.operatorId === operatorId && c.at > since).length;
+  return pains + injuries + rehab;
+}

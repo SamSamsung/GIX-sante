@@ -52,7 +52,14 @@ export function Onboarding({ api, user, onDone }: { api: Api; user: DemoUser; on
     try {
       // Accès Garmin entreprise : inscription sans montre simulée, puis autorisation réelle chez Garmin
       const realGarmin = provider === 'garmin' && api.garminEnterprise;
-      await api.command(user.id, { type: 'onboarding.complete', personal, goal, provider: realGarmin ? 'none' : provider, layout, consent: scope });
+      const timeZone = (() => {
+        try {
+          return Intl.DateTimeFormat().resolvedOptions().timeZone;
+        } catch {
+          return undefined;
+        }
+      })();
+      await api.command(user.id, { type: 'onboarding.complete', personal, goal, provider: realGarmin ? 'none' : provider, layout, consent: scope, timeZone });
       haptic([10, 40, 20]);
       if (realGarmin) {
         location.href = await api.garminConnect(user.id);

@@ -1,44 +1,46 @@
 /**
  * Client de données. Deux implémentations du même contrat :
- *  - HttpApi : l'API REST (apps/api), contrôle d'accès côté serveur.
+ *  - HttpApi : l'API REST (apps/api), contrôle d'accès côté serveur, SSE temps réel avec repli polling.
  *  - LocalApi : mode démo autonome, le moteur @gix/core tourne dans le navigateur.
  * Dans les deux cas, toutes les écritures passent par `command` (même moteur, mêmes droits),
  * et `subscribe` prévient l'écran quand les données changent ailleurs (Doc ↔ opérateur).
  */
 import {
+  activeConsent,
   buildDashboard,
   buildDemoStore,
   CommandError,
   computeAlerts,
-  dispatch,
-  docOverview,
-  getAudit,
-  getHistory,
-  getDevicesView,
   computeUnread,
-  getNormalizationView,
+  dispatch,
   dispatchOrg,
+  docOverview,
+  docRevokedOperators,
+  getAudit,
+  getDevicesView,
+  getHistory,
+  getNormalizationView,
   getProfileView,
   getRecovery,
   getScoreDetail,
   isCompatibleStore,
   mockNutrition,
   mockRecognize,
+  parseGarminActivityDetails,
   STORE_VERSION,
   toICS,
   toISODate,
-  parseGarminActivityDetails,
-  type ActivityDetails,
-  type GpActivityDetailsRaw,
   type AccessLogEntry,
+  type ActivityDetails,
   type Actor,
   type Alert,
   type Command,
-  type OrgCommand,
   type DashboardDTO,
   type DataStore,
+  type GpActivityDetailsRaw,
   type HistoryKind,
   type NutritionResult,
+  type OrgCommand,
   type Recognition,
   type RecognizedItem,
   type Role,
@@ -49,6 +51,7 @@ export type DemoUser = { id: string; role: Role; firstName: string; lastName: st
 export type ScoreDetail = ReturnType<typeof getScoreDetail>;
 export type AuditRow = ReturnType<typeof getAudit>[number];
 export type DocRow = ReturnType<typeof docOverview>[number];
+export type DocRevokedRow = ReturnType<typeof docRevokedOperators>[number];
 export type ProfileView = ReturnType<typeof getProfileView>;
 export type Recovery = ReturnType<typeof getRecovery>;
 export type DevicesView = ReturnType<typeof getDevicesView>;
@@ -90,16 +93,17 @@ export interface Api {
   operatorAudit(opId: string): Promise<AuditRow[]>;
   accessLog(opId: string): Promise<AccessLogEntry[]>;
   docOverview(): Promise<DocRow[]>;
+  docRevoked(): Promise<DocRevokedRow[]>;
   alerts(opId: string): Promise<Alert[]>;
   icsUrl(opId: string): Promise<string>;
   /** Appelé quand les données changent ailleurs (autre onglet, autre rôle, serveur). */
   subscribe(cb: () => void): () => void;
-  /** Agent IA repas : API Claude côté serveur si disponible, sinon simulation. */
+  /** Agent IA repas : moteur IA côté serveur interne si disponible, sinon simulation locale. */
   recognizeMeal(input: { image?: { data: string; mediaType: string }; text?: string }): Promise<Recognition>;
   mealNutrition(input: { dish?: string; items: RecognizedItem[] }): Promise<NutritionResult>;
 }
 
-/** Appel aux fonctions IA (Vercel ou API locale). Repli sur la simulation si indisponible. */
+/** Appel aux fonctions IA (serveur interne en cible, ou prévisualisation temporaire). Repli sur la simulation si indisponible. */
 async function aiCall<T>(path: string, body: unknown, token: string | null, fallback: () => T): Promise<T> {
   try {
     const r = await fetch(`/api/ai/${path}`, {
@@ -128,7 +132,10 @@ class HttpApi implements Api {
   me: DemoUser | null = null;
   /** Identité fournie par le SSO de l'entreprise (pas de choix de profil, pas de déconnexion locale). */
   sso = false;
-  constructor(public garminEnterprise = false) {}
+  constructor(
+    public garminEnterprise = false,
+    private sseEnabled = false,
+  ) {}
   async garminConnect(id: string) { return (await this.req<{ url: string }>(`/operators/${id}/garmin/connect`, { method: 'POST', body: '{}' })).url; }
   async garminDisconnect(id: string) { await this.req(`/operators/${id}/garmin`, { method: 'DELETE', body: '{}' }); }
   private token = '';
@@ -178,20 +185,63 @@ class HttpApi implements Api {
   operatorAudit(id: string) { return this.req<AuditRow[]>(`/operators/${id}/audit`); }
   accessLog(id: string) { return this.req<AccessLogEntry[]>(`/operators/${id}/access-log`); }
   docOverview() { return this.req<DocRow[]>('/doc/overview'); }
+  docRevoked() { return this.req<DocRevokedRow[]>('/doc/revoked'); }
   alerts(id: string) { return this.req<Alert[]>(`/operators/${id}/alerts`); }
-  async icsUrl(id: string) { return `${location.origin}/api/operators/${id}/calendar.ics?token=${encodeURIComponent(this.token)}`; }
+  async icsUrl(id: string) {
+    const { token } = await this.req<{ token: string }>(`/operators/${id}/calendar-token`);
+    return `${location.origin}/api/operators/${id}/calendar.ics?token=${encodeURIComponent(token)}`;
+  }
   subscribe(cb: () => void) {
+    let closed = false;
+    let es: EventSource | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let last = -1;
-    const t = setInterval(async () => {
-      try {
-        const { revision } = await this.req<{ revision: number }>('/revision');
-        if (last >= 0 && revision !== last) cb();
-        last = revision;
-      } catch {
-        /* réseau indisponible : on réessaiera */
+
+    const startPolling = () => {
+      if (pollTimer || closed) return;
+      pollTimer = setInterval(async () => {
+        if (document.visibilityState === 'hidden') return;
+        try {
+          const { revision } = await this.req<{ revision: number }>('/revision');
+          if (last >= 0 && revision !== last) cb();
+          last = revision;
+        } catch {
+          /* réseau indisponible : on réessaiera */
+        }
+      }, 8000);
+    };
+
+    const connectSse = async () => {
+      if (closed || !this.sseEnabled || typeof EventSource === 'undefined' || (!this.sso && !this.token)) {
+        startPolling();
+        return;
       }
-    }, 5000);
-    return () => clearInterval(t);
+      try {
+        const url = this.sso ? '/api/events' : `/api/events?token=${encodeURIComponent((await this.req<{ token: string }>('/events-token')).token)}`;
+        if (closed) return;
+        es = new EventSource(url);
+        es.addEventListener('change', () => cb());
+        es.onerror = () => {
+          es?.close();
+          es = null;
+          startPolling();
+        };
+      } catch {
+        startPolling();
+      }
+    };
+
+    void connectSse();
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !es && !closed) void connectSse();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      closed = true;
+      es?.close();
+      if (pollTimer) clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }
   recognizeMeal(input: Parameters<Api['recognizeMeal']>[0]) { return aiCall('recognize', input, this.token, () => mockRecognize({ text: input.text, seed: input.image?.data.slice(-64) })); }
   mealNutrition(input: Parameters<Api['mealNutrition']>[0]) { return aiCall('nutrition', input, this.token, () => mockNutrition(input.items)); }
@@ -220,9 +270,12 @@ class LocalApi implements Api {
   private load(): DataStore | null {
     try {
       const raw = localStorage.getItem(KEY);
-      const parsed = raw ? (JSON.parse(raw) as { day: string; store: DataStore }) : null;
-      // Données d'une ancienne version (structure différente) ou d'un autre jour : on régénère
-      return parsed?.day === new Date().toDateString() && isCompatibleStore(parsed.store) ? parsed.store : null;
+      const parsed = raw ? (JSON.parse(raw) as { day?: string; store: DataStore }) : null;
+      if (!parsed || !isCompatibleStore(parsed.store)) return null;
+      // Préserve les données si l'utilisateur a effectué des saisies (évite de tout effacer à minuit)
+      const hasUserEdits = parsed.store.audit.length > 0 || parsed.store.devices.some((d) => d.link === 'garmin_personal' && d.lastSyncAt);
+      if (parsed.day === new Date().toDateString() || hasUserEdits) return parsed.store;
+      return null;
     } catch {
       return null;
     }
@@ -239,11 +292,15 @@ class LocalApi implements Api {
     if (!this.me) throw new CommandError(401, 'Authentification requise');
     return { userId: this.me.id, role: this.me.role };
   }
+  private docScopeFor(opId: string) {
+    if (this.me?.role !== 'doc') return undefined;
+    return activeConsent(this.store, opId, this.me.id)?.scope;
+  }
   async users() { return this.store.users.map(({ id, role, firstName, lastName, callsign }) => ({ id, role, firstName, lastName, callsign })); }
   async login(u: DemoUser) { this.me = u; }
   async dashboard(id: string) { return buildDashboard(this.store, id, new Date()); }
-  async score(id: string, key: ScoreKey) { return getScoreDetail(this.store, id, key, new Date()); }
-  async history<K extends HistoryKind>(id: string, kind: K) { return structuredClone(getHistory(this.store, id, kind, new Date())) as History<K>; }
+  async score(id: string, key: ScoreKey) { return getScoreDetail(this.store, id, key, new Date(), 30, undefined, this.docScopeFor(id)); }
+  async history<K extends HistoryKind>(id: string, kind: K) { return structuredClone(getHistory(this.store, id, kind, new Date(), 14, this.docScopeFor(id))) as History<K>; }
   async profile(id: string) { return structuredClone(getProfileView(this.store, id, new Date())); }
   async recovery(id: string) { return structuredClone(getRecovery(this.store, id, new Date())); }
   async devices(id: string) { return structuredClone(getDevicesView(this.store, id, new Date())); }
@@ -260,7 +317,7 @@ class LocalApi implements Api {
     return {
       exportedAt: new Date().toISOString(),
       profile: s.profiles.find((p) => p.userId === id),
-      ...Object.fromEntries((['consents', 'devices', 'sleeps', 'dailies', 'activities', 'meals', 'hydration', 'checkins', 'injuries', 'plans', 'completions', 'events', 'calendar', 'accessLog', 'audit'] as const).map((k) => [k, mine(s[k] as Array<{ operatorId: string }>)])),
+      ...Object.fromEntries((['consents', 'devices', 'sleeps', 'dailies', 'activities', 'glucose', 'meals', 'hydration', 'checkins', 'injuries', 'plans', 'completions', 'events', 'calendar', 'weights', 'accessLog', 'audit'] as const).map((k) => [k, mine(s[k] as Array<{ operatorId: string }>)])),
     };
   }
   async command(id: string, cmd: Command) {
@@ -275,7 +332,7 @@ class LocalApi implements Api {
     if (!r.ok) throw new Error(body?.error ?? `Détail indisponible (HTTP ${r.status})`);
     return parseGarminActivityDetails(body as GpActivityDetailsRaw);
   }
-  /** Le serveur (fonction Vercel) tire les données Garmin avec la clé ; le moteur local les ingère. */
+  /** Prévisualisation hors-ligne : la passerelle serveur tire les données Garmin avec la clé ; le moteur local les ingère. */
   async syncDevice(id: string, deviceId: string) {
     const r = await fetch(`/api/garmin/sync?operatorId=${encodeURIComponent(id)}&days=30&today=${toISODate(new Date())}`, { signal: AbortSignal.timeout(65_000) });
     const ct = r.headers.get('content-type') ?? '';
@@ -288,6 +345,7 @@ class LocalApi implements Api {
   async operatorAudit(id: string) { return getAudit(this.store, { operatorId: id }); }
   async accessLog(id: string) { return this.store.accessLog.filter((l) => l.operatorId === id).sort((a, b) => b.at.localeCompare(a.at)); }
   async docOverview() { return docOverview(this.store, this.actor.userId, new Date()); }
+  async docRevoked() { return docRevokedOperators(this.store, this.actor.userId); }
   async alerts(id: string) { return computeAlerts(this.store, id, new Date()); }
   async icsUrl(id: string) {
     const ics = toICS(this.store.calendar.filter((c) => c.operatorId === id));
@@ -317,10 +375,10 @@ export async function createApi(): Promise<Api> {
   if (!__DEMO__) {
     try {
       const r = await fetch('/api/health', { signal: AbortSignal.timeout(1500) });
-      // Un hébergement statique (Vercel, preview) peut renvoyer index.html : on exige le JSON de l'API.
+      // Un hébergement statique (démo/prévisualisation sans API) peut renvoyer index.html : on exige le JSON de l'API.
       const body = r.ok && (r.headers.get('content-type') ?? '').includes('json') ? await r.json() : null;
       if (body?.ok === true) {
-        const api = new HttpApi(body.garmin?.enterprise === true);
+        const api = new HttpApi(body.garmin?.enterprise === true, body.sse === true);
         // Production : l'identité vient du SSO de l'entreprise, pas d'écran de choix de profil
         if (body.auth === 'proxy') {
           const me = await fetch('/api/auth/me').then((x) => (x.ok ? (x.json() as Promise<DemoUser>) : null)).catch(() => null);

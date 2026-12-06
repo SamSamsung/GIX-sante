@@ -3,20 +3,22 @@
  * Mêmes données que l'opérateur, synchronisées : tout ce que le Doc ajoute ou corrige apparaît chez
  * l'opérateur (badge « Doc » / « Modifié par le staff »), et inversement. Chaque action est tracée.
  */
-import { AlertTriangle, ChevronLeft, LogOut, RefreshCw } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { GOALS, SCORE_META, ZONE_LABELS, type Alert, type BodyZone, type ScoreKey } from '@gix/core';
-import { Field, Stepper, toLocalInput, fromLocalInput } from '../components/Form';
-import type { Api, AuditRow, DemoUser, DocRow, ProfileView, Recovery } from '../lib/api';
+import { AlertTriangle, ChevronLeft, LogOut, Pencil, RefreshCw, Search, ShieldOff } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { EXERCISES, GOALS, SCORE_META, ZONE_LABELS, type Alert, type BodyZone, type ScoreKey } from '@gix/core';
+import { Field, fromLocalInput, Stepper, toLocalInput } from '../components/Form';
+import { Sheet } from '../components/Sheet';
+import type { Api, AuditRow, DemoUser, DocRevokedRow, DocRow, ProfileView, Recovery } from '../lib/api';
+import { syncLinked, useAutoSync } from '../lib/sync';
 import { scoreColor } from '../lib/theme';
 import { fmtHm, setThemeColor, timeAgo } from '../lib/ui';
 import { PainSheet } from '../widgets/CheckIn';
-import { syncLinked, useAutoSync } from '../lib/sync';
 import { Reference } from './Reference';
 import { ScoreDetail } from './ScoreDetail';
 
 const LVL: Record<string, string> = { act: 'À traiter', watch: 'À surveiller', info: 'Info' };
 const KEYS: ScoreKey[] = ['sante', 'forme', 'sommeil', 'douleur', 'nutrition'];
+type DocFilter = 'all' | 'act' | 'watch' | 'injured';
 
 function ScorePill({ v, k }: { v: number | null; k?: ScoreKey }) {
   return (
@@ -28,19 +30,44 @@ function ScorePill({ v, k }: { v: number | null; k?: ScoreKey }) {
 
 export function DocSpace({ api, me, rev, onLogout }: { api: Api; me: DemoUser; rev: number; onLogout: () => void }) {
   const [rows, setRows] = useState<DocRow[] | null>(null);
+  const [revoked, setRevoked] = useState<DocRevokedRow[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [tab, setTab] = useState<'ops' | 'ref' | 'audit'>('ops');
   const [audit, setAudit] = useState<AuditRow[]>([]);
   const [open, setOpen] = useState<DocRow | null>(null);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<DocFilter>('all');
   const [local, setLocal] = useState(0);
 
   useEffect(() => {
     setThemeColor('#F5F7F5');
-    api.docOverview().then((r) => {
-      setRows(r);
-      setOpen((o) => (o ? r.find((x) => x.operator.id === o.operator.id) ?? null : null));
-    });
-    api.myAudit().then(setAudit);
+    api
+      .docOverview()
+      .then((r) => {
+        setLoadError(null);
+        setRows(r);
+        const match = location.pathname.match(/^\/doc\/op\/([^/]+)$/);
+        setOpen((o) => {
+          if (o) return r.find((x) => x.operator.id === o.operator.id) ?? null;
+          if (match) return r.find((x) => x.operator.id === decodeURIComponent(match[1])) ?? null;
+          return null;
+        });
+      })
+      .catch((e) => setLoadError((e as Error).message || 'Impossible de charger les opérateurs'));
+    api.docRevoked().then(setRevoked).catch(() => undefined);
+    api.myAudit().then(setAudit).catch(() => undefined);
   }, [api, rev, local]);
+
+  useEffect(() => {
+    const onPop = () => {
+      const match = location.pathname.match(/^\/doc\/op\/([^/]+)$/);
+      if (!match) setOpen(null);
+      else if (rows) setOpen(rows.find((x) => x.operator.id === decodeURIComponent(match[1])) ?? null);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [rows]);
+
   // Opérateurs avec une montre connectée pour de vrai : synchro à l'ouverture de l'espace Doc
   const opIds = rows?.map((r) => r.operator.id).join(',') ?? '';
   useEffect(() => {
@@ -48,7 +75,42 @@ export function DocSpace({ api, me, rev, onLogout }: { api: Api; me: DemoUser; r
     for (const id of opIds.split(',')) syncLinked(api, id).then((ok) => ok && setLocal((x) => x + 1));
   }, [api, opIds]);
 
-  if (open) return <DocOperator api={api} row={open} rev={rev + local} onBack={() => setOpen(null)} onChanged={() => setLocal((x) => x + 1)} />;
+  const filteredRows = useMemo(() => {
+    if (!rows) return null;
+    const q = query.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (filter === 'act' && r.level !== 'act') return false;
+      if (filter === 'watch' && r.level !== 'watch' && r.level !== 'act') return false;
+      if (filter === 'injured' && !r.injury) return false;
+      if (q) {
+        const hay = `${r.operator.firstName} ${r.operator.lastName} ${r.operator.callsign ?? ''} ${r.injury?.label ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [rows, query, filter]);
+
+  const openOperator = (r: DocRow) => {
+    setOpen(r);
+    try {
+      if (location.protocol !== 'file:') history.pushState(null, '', `/doc/op/${encodeURIComponent(r.operator.id)}`);
+    } catch {
+      /* ignore */
+    }
+    if (r.unread > 0) {
+      void api.command(r.operator.id, { type: 'doc.markSeen' }).then(() => setLocal((x) => x + 1)).catch(() => undefined);
+    }
+  };
+  const closeOperator = () => {
+    setOpen(null);
+    try {
+      if (location.protocol !== 'file:') history.pushState(null, '', '/doc');
+    } catch {
+      /* ignore */
+    }
+  };
+
+  if (open) return <DocOperator api={api} row={open} rev={rev + local} onBack={closeOperator} onChanged={() => setLocal((x) => x + 1)} />;
 
   return (
     <div className="screen">
@@ -68,42 +130,101 @@ export function DocSpace({ api, me, rev, onLogout }: { api: Api; me: DemoUser; r
         {tab === 'ref' && <Reference api={api} rev={rev + local} onChanged={() => setLocal((x) => x + 1)} />}
 
         {tab === 'ops' && (
-          <div className="card scroll-x">
-            <p className="w-sub" style={{ marginTop: 0, display: 'flex', gap: 6, alignItems: 'center' }}>
-              <RefreshCw size={13} aria-hidden /> Triés par niveau d'alerte · synchronisés avec les téléphones des opérateurs
-            </p>
-            {!rows ? (
-              <span className="spinner" aria-label="Chargement" />
-            ) : (
-              <table className="doc-table">
-                <thead>
-                  <tr>
-                    <th>Opérateur</th>
-                    <th>Alerte</th>
-                    {KEYS.map((k) => <th key={k} className={k === 'sante' ? '' : 'hide-sm'}>{SCORE_META[k].label}</th>)}
-                    <th className="hide-sm">Synchro</th>
-                    <th className="hide-sm">Récupération</th>
-                    <th className="hide-sm">Prochain RDV</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.operator.id} className="row" onClick={() => setOpen(r)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && setOpen(r)}>
-                      <td><strong>{r.operator.firstName} {r.operator.lastName}</strong></td>
-                      <td>
-                        {r.level ? <span className={`lvl ${r.level}`}>{LVL[r.level]} · {r.alerts.length}</span> : <span className="lvl ok">RAS</span>}
-                        {r.alerts[0] && <div className="w-sub" style={{ marginTop: 4 }}>{r.alerts[0].title}</div>}
-                      </td>
-                      {KEYS.map((k) => <td key={k} className={k === 'sante' ? '' : 'hide-sm'}><ScorePill v={(r.scores as Record<string, { value: number | null }>)[k]?.value ?? null} /></td>)}
-                      <td className="hide-sm">{r.lastSync ? timeAgo(r.lastSync) : '—'}</td>
-                      <td className="hide-sm">{r.injury?.label ?? '—'}</td>
-                      <td className="hide-sm">{r.nextCheckup ? new Date(r.nextCheckup.start).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : '—'}</td>
-                    </tr>
+          <>
+            <div className="card scroll-x">
+              <p className="w-sub" style={{ marginTop: 0, display: 'flex', gap: 6, alignItems: 'center' }}>
+                <RefreshCw size={13} aria-hidden /> Triés par niveau d'alerte · synchronisés avec les téléphones des opérateurs
+              </p>
+
+              {/* Recherche & filtres */}
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
+                <div style={{ position: 'relative', flex: '1 1 200px', maxWidth: 320 }}>
+                  <Search size={15} aria-hidden style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--ink-3)' }} />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 32, height: 36 }}
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Rechercher un opérateur…"
+                    aria-label="Rechercher un opérateur"
+                  />
+                </div>
+                <div className="chips-row" style={{ margin: 0 }}>
+                  {(
+                    [
+                      ['all', `Tous (${rows?.length ?? 0})`],
+                      ['act', 'À traiter'],
+                      ['watch', 'Alertes'],
+                      ['injured', 'Blessés'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button key={id} type="button" className={`chip-btn ${filter === id ? 'on' : ''}`} onClick={() => setFilter(id)}>
+                      {label}
+                    </button>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              </div>
+
+              {loadError ? (
+                <div>
+                  <p className="muted" style={{ fontSize: 14 }}>{loadError}</p>
+                  <button className="btn sm secondary" onClick={() => setLocal((x) => x + 1)}>Réessayer</button>
+                </div>
+              ) : !filteredRows ? (
+                <span className="spinner" aria-label="Chargement" />
+              ) : filteredRows.length === 0 ? (
+                <p className="w-sub">Aucun opérateur ne correspond à ce filtre.</p>
+              ) : (
+                <table className="doc-table">
+                  <thead>
+                    <tr>
+                      <th>Opérateur</th>
+                      <th>Alerte</th>
+                      {KEYS.map((k) => <th key={k} className={k === 'sante' ? '' : 'hide-sm'}>{SCORE_META[k].label}</th>)}
+                      <th className="hide-sm">Synchro</th>
+                      <th className="hide-sm">Récupération</th>
+                      <th className="hide-sm">Prochain RDV</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRows.map((r) => (
+                      <tr key={r.operator.id} className="row" onClick={() => openOperator(r)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && openOperator(r)}>
+                        <td>
+                          <strong>{r.operator.firstName} {r.operator.lastName}</strong>
+                          {r.unread > 0 && <span className="new-badge" style={{ marginLeft: 6 }}>Nouveau · {r.unread}</span>}
+                        </td>
+                        <td>
+                          {r.level ? <span className={`lvl ${r.level}`}>{LVL[r.level]} · {r.alerts.length}</span> : <span className="lvl ok">RAS</span>}
+                          {r.alerts[0] && <div className="w-sub" style={{ marginTop: 4 }}>{r.alerts[0].title}</div>}
+                        </td>
+                        {KEYS.map((k) => <td key={k} className={k === 'sante' ? '' : 'hide-sm'}><ScorePill v={(r.scores as Record<string, { value: number | null }>)[k]?.value ?? null} /></td>)}
+                        <td className="hide-sm">{r.lastSync ? timeAgo(r.lastSync) : '—'}</td>
+                        <td className="hide-sm">{r.injury?.label ?? '—'}</td>
+                        <td className="hide-sm">{r.nextCheckup ? new Date(r.nextCheckup.start).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {revoked.length > 0 && (
+              <div className="card">
+                <strong className="card-title" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <ShieldOff size={15} aria-hidden /> Partage retiré
+                </strong>
+                <p className="w-sub" style={{ marginTop: 4 }}>Ces opérateurs ont retiré leur accord de partage : aucune donnée de santé n’est accessible.</p>
+                <ul className="audit">
+                  {revoked.map((u) => (
+                    <li key={u.id}>
+                      <strong>{u.firstName} {u.lastName}</strong>
+                      <small>Partage retiré {timeAgo(u.revokedAt)}</small>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
-          </div>
+          </>
         )}
 
         {tab === 'audit' && (
@@ -136,16 +257,17 @@ function DocOperator({ api, row, rev, onBack, onChanged }: { api: Api; row: DocR
   const [prof, setProf] = useState<ProfileView | null>(null);
   const [msg, setMsg] = useState('');
   const [pain, setPain] = useState(false);
+  const [editPhase, setEditPhase] = useState<{ planId: string; phaseId: string; name: string; exerciseIds: string[] } | null>(null);
   const [inj, setInj] = useState<{ zone: BodyZone; label: string; severity: 1 | 2 | 3; occurredOn: string }>({ zone: 'knee_r', label: '', severity: 2, occurredOn: new Date().toISOString().slice(0, 10) });
   const [instr, setInstr] = useState('');
   useAutoSync(api, op.id, onChanged);
   const [rdv, setRdv] = useState({ kind: 'checkup' as 'checkup' | 'staff', start: toLocalInput(new Date(new Date().setHours(9, 0, 0, 0) + 2 * 86_400_000).toISOString()), duration: 30, location: 'Espace santé' });
 
   useEffect(() => {
-    api.alerts(op.id).then(setAlerts);
-    api.operatorAudit(op.id).then(setJournal);
-    api.recovery(op.id).then(setRecovery);
-    api.profile(op.id).then(setProf);
+    api.alerts(op.id).then(setAlerts).catch(() => undefined);
+    api.operatorAudit(op.id).then(setJournal).catch(() => undefined);
+    api.recovery(op.id).then(setRecovery).catch(() => setRecovery(null));
+    api.profile(op.id).then(setProf).catch(() => undefined);
   }, [api, op.id, rev]);
 
   const run = async (cmd: Parameters<Api['command']>[1], ok: string) => {
@@ -208,7 +330,7 @@ function DocOperator({ api, row, rev, onBack, onChanged }: { api: Api; row: DocR
             {recovery?.plans.filter((p) => p.injury?.status === 'active').map((plan) => (
               <div className="card" key={plan.id}>
                 <strong className="card-title">Plan de retour · {plan.injury.label}</strong>
-                <p className="w-sub">Allongez ou raccourcissez une phase : les suivantes glissent et son calendrier est mis à jour.</p>
+                <p className="w-sub">Allongez ou raccourcissez une phase, ou ajustez ses exercices : le calendrier de l’opérateur suit.</p>
                 <ul className="audit">
                   {plan.phases.map((ph) => (
                     <li key={ph.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
@@ -217,7 +339,8 @@ function DocOperator({ api, row, rev, onBack, onChanged }: { api: Api; row: DocR
                         <small>{new Date(`${ph.startDate}T12:00:00`).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })} → {new Date(`${ph.targetDate}T12:00:00`).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })} · {ph.exercises.map((e) => e.name).join(', ')}</small>
                       </span>
                       {ph.status !== 'done' && (
-                        <span style={{ display: 'flex', gap: 4 }}>
+                        <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                          <button className="btn sm secondary" aria-label={`Modifier les exercices de ${ph.name}`} onClick={() => setEditPhase({ planId: plan.id, phaseId: ph.id, name: ph.name, exerciseIds: [...ph.exerciseIds] })}><Pencil size={13} aria-hidden /></button>
                           <button className="btn sm secondary" aria-label={`Raccourcir ${ph.name} de 2 jours`} onClick={() => run({ type: 'plan.shiftPhase', planId: plan.id, phaseId: ph.id, days: -2 }, `Phase « ${ph.name} » raccourcie de 2 jours.`)}>−2 j</button>
                           <button className="btn sm secondary" aria-label={`Prolonger ${ph.name} de 2 jours`} onClick={() => run({ type: 'plan.shiftPhase', planId: plan.id, phaseId: ph.id, days: 2 }, `Phase « ${ph.name} » prolongée de 2 jours.`)}>+2 j</button>
                         </span>
@@ -319,6 +442,45 @@ function DocOperator({ api, row, rev, onBack, onChanged }: { api: Api; row: DocR
           if (await run({ type: 'pain.add', pains }, 'Douleur ajoutée.')) setPain(false);
         }}
       />
+      <Sheet open={!!editPhase} onClose={() => setEditPhase(null)} label="Modifier les exercices de la phase">
+        {editPhase && (
+          <>
+            <h2>Exercices · {editPhase.name}</h2>
+            <p className="lead">Choisissez les exercices prescrits pour cette phase du Plan de retour.</p>
+            <div className="chips-row" style={{ marginBottom: 14 }}>
+              {EXERCISES.map((ex) => {
+                const on = editPhase.exerciseIds.includes(ex.id);
+                return (
+                  <button
+                    key={ex.id}
+                    type="button"
+                    className={`chip-btn ${on ? 'on' : ''}`}
+                    onClick={() =>
+                      setEditPhase({
+                        ...editPhase,
+                        exerciseIds: on ? editPhase.exerciseIds.filter((x) => x !== ex.id) : [...editPhase.exerciseIds, ex.id],
+                      })
+                    }
+                  >
+                    {ex.name}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              className="btn primary"
+              disabled={!editPhase.exerciseIds.length}
+              onClick={async () => {
+                if (await run({ type: 'plan.setPhaseExercises', planId: editPhase.planId, phaseId: editPhase.phaseId, exerciseIds: editPhase.exerciseIds }, `Exercices de la phase « ${editPhase.name} » mis à jour.`)) {
+                  setEditPhase(null);
+                }
+              }}
+            >
+              Enregistrer ({editPhase.exerciseIds.length})
+            </button>
+          </>
+        )}
+      </Sheet>
     </div>
   );
 }

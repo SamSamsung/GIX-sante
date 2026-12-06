@@ -311,3 +311,117 @@ test('glycémie estimée : un repas qui vient d’être pris est prolongé en pr
   // courbe lisse : pas de saut de plus de 0,25 g/L en 10 min
   assert.ok(pts.every((p, i) => i === 0 || Math.abs(p.v - pts[i - 1].v) <= 0.25));
 });
+
+test('Garmin webhooks séparés : hrv et stressDetails arrivés avant ou après sleeps/dailies ne sont jamais perdus', async () => {
+  const { ingest, buildContext, toISODate } = await import('./index');
+  const s = buildDemoStore(now);
+  const devId = 'dev_zev_garmin';
+  const d1 = toISODate(now);
+  const d2 = toISODate(new Date(now.getTime() - 86_400_000));
+  const sec = Math.floor(now.getTime() / 1000);
+
+  // Cas 1 : `hrv` et `stressDetails` arrivent AVANT `sleeps` et `dailies`
+  ingest(s, devId, 'push', { hrv: [{ summaryId: 'h1', calendarDate: d1, lastNightAvg: 72, lastNight5MinHigh: 95, startTimeInSeconds: sec }] }, now);
+  ingest(s, devId, 'push', { stressDetails: [{ summaryId: 'st1', calendarDate: d1, timeOffsetBodyBatteryValues: { '0': 84, '36000': 38 } }] }, now);
+  // Avant l'arrivée de `sleeps`, le support VFC seul ne doit pas fausser le score Sommeil (0 min)
+  assert.equal(buildDashboard(s, DEMO_IDS.zev, now).sleep, null);
+  ingest(
+    s,
+    devId,
+    'push',
+    {
+      sleeps: [{ summaryId: 'sl1', calendarDate: d1, startTimeInSeconds: sec - 28800, startTimeOffsetInSeconds: 3600, durationInSeconds: 25200, deepSleepDurationInSeconds: 5400, lightSleepDurationInSeconds: 13800, remSleepInSeconds: 6000, awakeDurationInSeconds: 1200, sleepLevelsMap: {}, validation: 'ENHANCED_FINAL' }],
+      dailies: [{ summaryId: 'da1', calendarDate: d1, startTimeInSeconds: sec - 36000, startTimeOffsetInSeconds: 3600, durationInSeconds: 86400, steps: 9500, activeKilocalories: 520, restingHeartRateInBeatsPerMinute: 54, averageStressLevel: 24, bodyBatteryChargedValue: 50, bodyBatteryDrainedValue: 40, moderateIntensityDurationInSeconds: 600, vigorousIntensityDurationInSeconds: 900 }],
+    },
+    now,
+  );
+  const c1 = buildContext(s, DEMO_IDS.zev, now);
+  assert.equal(c1.sleeps.get(d1)?.avgHrv, 72);
+  assert.equal(c1.sleeps.get(d1)?.stagesUnknown, undefined);
+  assert.equal(c1.dailies.get(d1)?.bodyBatteryHigh, 84);
+  assert.equal(c1.dailies.get(d1)?.steps, 9500);
+
+  // Cas 2 : `sleeps`/`dailies` arrivent AVANT `hrv`/`stressDetails`
+  ingest(
+    s,
+    devId,
+    'push',
+    {
+      sleeps: [{ summaryId: 'sl2', calendarDate: d2, startTimeInSeconds: sec - 86400 - 28800, startTimeOffsetInSeconds: 3600, durationInSeconds: 26000, deepSleepDurationInSeconds: 5400, lightSleepDurationInSeconds: 14600, remSleepInSeconds: 6000, awakeDurationInSeconds: 900, sleepLevelsMap: {}, validation: 'ENHANCED_FINAL' }],
+      dailies: [{ summaryId: 'da2', calendarDate: d2, startTimeInSeconds: sec - 86400, startTimeOffsetInSeconds: 3600, durationInSeconds: 86400, steps: 8100, activeKilocalories: 410, restingHeartRateInBeatsPerMinute: 55, averageStressLevel: 26, bodyBatteryChargedValue: 45, bodyBatteryDrainedValue: 40, moderateIntensityDurationInSeconds: 300, vigorousIntensityDurationInSeconds: 600 }],
+    },
+    now,
+  );
+  ingest(s, devId, 'push', { hrv: [{ summaryId: 'h2', calendarDate: d2, lastNightAvg: 69, lastNight5MinHigh: 88, startTimeInSeconds: sec - 86400 }] }, now);
+  ingest(s, devId, 'push', { stressDetails: [{ summaryId: 'st2', calendarDate: d2, timeOffsetBodyBatteryValues: { '0': 79, '36000': 35 } }] }, now);
+  const c2 = buildContext(s, DEMO_IDS.zev, now);
+  assert.equal(c2.sleeps.get(d2)?.avgHrv, 69);
+  assert.equal(c2.dailies.get(d2)?.bodyBatteryHigh, 79);
+  assert.equal(c2.dailies.get(d2)?.steps, 8100);
+});
+
+test('consentement granulaire, révocation visible côté Doc, et effacement RGPD complet', async () => {
+  const { docRevokedOperators, getScoreDetail, getProfileView } = await import('./index');
+  const s = buildDemoStore(now);
+  const lucas = { userId: DEMO_IDS.lucas, role: 'operator' as const };
+  // Limite le partage au sommeil uniquement
+  dispatch(s, lucas, DEMO_IDS.lucas, { type: 'consent.setScope', scope: ['sleep'] }, now);
+  const row = docOverview(s, DEMO_IDS.doc, now).find((r) => r.operator.id === DEMO_IDS.lucas)!;
+  assert.notEqual(row.scores.sommeil.value, null);
+  assert.equal(row.scores.nutrition.value, null);
+  assert.throws(() => getScoreDetail(s, DEMO_IDS.lucas, 'nutrition', now, 30, undefined, ['sleep']), CommandError);
+
+  // Révocation → apparaît dans docRevokedOperators sans donnée de santé, et alerte consent_revoked uniquement sans consentement actif
+  dispatch(s, lucas, DEMO_IDS.lucas, { type: 'consent.revoke' }, now);
+  assert.ok(docRevokedOperators(s, DEMO_IDS.doc).some((u) => u.id === DEMO_IDS.lucas));
+  assert.ok(computeAlerts(s, DEMO_IDS.lucas, now).some((a) => a.kind === 'consent_revoked'));
+  dispatch(s, lucas, DEMO_IDS.lucas, { type: 'consent.grant' }, now);
+  assert.ok(!computeAlerts(s, DEMO_IDS.lucas, now).some((a) => a.kind === 'consent_revoked'));
+
+  // Effacement RGPD complet : supprime calibrations, pesées, seen, docSeen et réinitialise le profil
+  dispatch(s, lucas, DEMO_IDS.lucas, { type: 'weight.add', weightKg: 77.5, bodyFatPct: 12.5 }, now);
+  assert.ok(getProfileView(s, DEMO_IDS.lucas, now).weights.length > 0);
+  dispatch(s, lucas, DEMO_IDS.lucas, { type: 'data.erase' }, now);
+  assert.equal(s.weights.filter((w) => w.operatorId === DEMO_IDS.lucas).length, 0);
+  assert.equal(s.seen[DEMO_IDS.lucas], undefined);
+  assert.equal(s.profiles.find((p) => p.userId === DEMO_IDS.lucas)?.onboardedAt, null);
+});
+
+test('fuseau horaire, TRIMP personnalisé, pesées, exercices de phase et nouveautés côté Doc', async () => {
+  const { toISODate, localHour, trimp, getProfileView, EXERCISES } = await import('./index');
+  // Fuseau horaire : 2026-12-06T23:30:00Z est déjà le 7 décembre à Paris (UTC+1)
+  const utcLate = new Date('2026-12-06T23:30:00Z');
+  assert.equal(toISODate(utcLate, 'UTC'), '2026-12-06');
+  assert.equal(toISODate(utcLate, 'Europe/Paris'), '2026-12-07');
+  assert.ok(Math.abs(localHour(utcLate, 'Europe/Paris') - 0.5) < 0.01);
+
+  // TRIMP personnalisé homme vs femme
+  const mLoad = trimp(45, 155, { hrRest: 50, hrMax: 190, sex: 'M' });
+  const fLoad = trimp(45, 155, { hrRest: 50, hrMax: 190, sex: 'F' });
+  assert.notEqual(mLoad, fLoad);
+  assert.ok(mLoad > 0 && fLoad > 0);
+
+  // Pesée + modification des exercices d'une phase + nouveautés côté Doc
+  const s = buildDemoStore(now);
+  const karim = { userId: DEMO_IDS.karim, role: 'operator' as const };
+  const doc = { userId: DEMO_IDS.doc, role: 'doc' as const };
+  dispatch(s, karim, DEMO_IDS.karim, { type: 'weight.add', weightKg: 82.4 }, now);
+  assert.equal(getProfileView(s, DEMO_IDS.karim, now).profile.personal.weightKg, 82.4);
+
+  const plan = getRecovery(s, DEMO_IDS.karim, now).plans[0];
+  const current = plan.phases.find((p) => p.status === 'current')!;
+  const picked = [EXERCISES[0].id, EXERCISES[3].id];
+  dispatch(s, doc, DEMO_IDS.karim, { type: 'plan.setPhaseExercises', planId: plan.id, phaseId: current.id, exerciseIds: picked }, now);
+  assert.deepEqual(
+    getRecovery(s, DEMO_IDS.karim, now).plans[0].phases.find((p) => p.id === current.id)!.exerciseIds,
+    picked,
+  );
+
+  // Nouveauté côté Doc puis acquittement
+  dispatch(s, karim, DEMO_IDS.karim, { type: 'pain.add', pains: [{ zone: 'knee_l', intensity: 3 }] }, new Date(now.getTime() + 5000));
+  const before = docOverview(s, DEMO_IDS.doc, new Date(now.getTime() + 6000)).find((r) => r.operator.id === DEMO_IDS.karim)!.unread;
+  assert.ok(before >= 1);
+  dispatch(s, doc, DEMO_IDS.karim, { type: 'doc.markSeen' }, new Date(now.getTime() + 10_000));
+  const after = docOverview(s, DEMO_IDS.doc, new Date(now.getTime() + 11_000)).find((r) => r.operator.id === DEMO_IDS.karim)!.unread;
+  assert.equal(after, 0);
+});

@@ -261,7 +261,8 @@ export function buildDemoStore(now = new Date()): DataStore {
     {
       const r = rng(hashString(`lucas${date}`));
       const t = i / DAYS;
-      const acts = jitterActs(WEEK_LUCAS[dow], r);
+      const baseActs = isToday && !WEEK_LUCAS[dow].some((a) => a.startHour + a.durationMin / 60 <= nowH) ? [RUN, ...WEEK_LUCAS[dow]] : WEEK_LUCAS[dow];
+      const acts = jitterActs(baseActs, r);
       const day: SimDay = {
         date,
         sleep: { bedtime: 22.8 + r.normal(0, 0.25), durationMin: 462 + r.normal(0, 22), deepPct: 0.19 + r.normal(0, 0.015), remPct: 0.23 + r.normal(0, 0.02), awakeMin: 16 + r.range(0, 12) },
@@ -486,6 +487,19 @@ export function buildDemoStore(now = new Date()): DataStore {
     { id: 'log2', operatorId: DEMO_IDS.karim, actorId: DEMO_IDS.doc, actorRole: 'doc', action: 'Modification du Plan de retour', at: ago(7, 8) },
     { id: 'log3', operatorId: DEMO_IDS.lucas, actorId: DEMO_IDS.doc, actorRole: 'doc', action: 'Consultation du suivi', at: ago(2, 17.8) },
   );
+
+  // ── Historique des pesées (30 jours) ──
+  const seedWeights: Array<[string, Array<[number, number, number?]>]> = [
+    [DEMO_IDS.lucas, [[28, 79.4, 13.4], [21, 79.1, 13.2], [14, 79.3, 13.2], [7, 79.0, 13.1], [1, 79.0, 13.0]]],
+    [DEMO_IDS.karim, [[28, 83.2], [18, 83.6], [8, 84.0], [2, 84.0]]],
+    [DEMO_IDS.thomas, [[28, 88.2, 18.2], [21, 87.5, 17.8], [14, 86.9, 17.4], [7, 86.4, 17.1], [2, 86.0, 17.0]]],
+  ];
+  for (const [opId, pts] of seedWeights) {
+    for (const [daysAgo, weightKg, bodyFatPct] of pts) {
+      const date = addDays(today, -daysAgo);
+      s.weights.push({ id: `wt_${opId}_${daysAgo}`, operatorId: opId, date, at: atTime(date, 7, 15).toISOString(), weightKg, bodyFatPct });
+    }
+  }
 
   // ── Dernières visites (démo des nouveautés : ce que le staff a ajouté depuis apparaît « Nouveau ») ──
   s.seen = {

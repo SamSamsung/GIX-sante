@@ -3,10 +3,10 @@
  * Opérateur et Doc passent par le même `dispatch` : mêmes données, mêmes règles, et chaque écriture
  * est tracée dans le journal des actions (`store.audit`), avec la valeur d'origine en cas de correction.
  */
-import { canAccessOperator, type Actor, type Permission } from './access';
+import { ALL_CONSENT_SCOPES, canAccessOperator, scopeAllowsScore, type Actor, type Permission } from './access';
 import { buildContext } from './context';
 import { findExercise, generateReturnPlan, planCalendarItems } from './rehab';
-import { GOALS } from './goals';
+import { DEFAULT_PERSONAL, GOALS } from './goals';
 import { mockGarminPayloads, mockOuraPayloads, mockPolarPayloads, mockWhoopPayloads, providers } from './providers';
 import { ingest } from './store';
 import { CATEGORY_LABELS, DEFAULT_SOURCES } from './sources';
@@ -22,6 +22,7 @@ import type {
   CalendarItem,
   CheckIn,
   Consent,
+  ConsentScope,
   Device,
   Goal,
   PersonalInfo,
@@ -39,6 +40,7 @@ import type {
   PainReport,
   ScoreKey,
   SleepSession,
+  WeightEntry,
   WidgetPref,
 } from './types';
 import { addDays, atTime, clamp, hashString, rng, round, toISODate, uid } from './util';
@@ -74,7 +76,7 @@ export type Command =
   | { type: 'activity.update'; id: string; durationMin?: number; rpe?: number; label?: string; activityType?: Activity['type'] }
   | { type: 'activity.delete'; id: string }
   | { type: 'steps.update'; date: ISODate; steps: number }
-  | { type: 'meal.add'; label: string; at?: string; items: MealItemInput[]; source: 'photo' | 'manual'; analyzer: 'claude' | 'mock' | 'database'; emoji?: string }
+  | { type: 'meal.add'; label: string; at?: string; items: MealItemInput[]; source: 'photo' | 'manual'; analyzer: 'internal_ai' | 'claude' | 'mock' | 'database'; emoji?: string }
   | { type: 'meal.update'; id: string; label?: string; items: MealItemInput[] }
   | { type: 'meal.delete'; id: string }
   | { type: 'layout.set'; layout: WidgetPref[] }
@@ -83,20 +85,24 @@ export type Command =
   | { type: 'event.add'; kind: 'instruction' | 'note'; title: string; detail?: string }
   | { type: 'calendar.add'; kind: 'checkup' | 'staff' | 'training'; title: string; start: string; durationMin: number; location?: string }
   | { type: 'consent.revoke' }
-  | { type: 'consent.grant' }
-  | { type: 'profile.update'; personal?: Partial<PersonalInfo>; goal?: Partial<Pick<Goal, 'type' | 'pace' | 'targetWeightKg'>> }
+  | { type: 'consent.grant'; scope?: ConsentScope[] }
+  | { type: 'consent.setScope'; scope: ConsentScope[] }
+  | { type: 'profile.update'; personal?: Partial<PersonalInfo>; goal?: Partial<Pick<Goal, 'type' | 'pace' | 'targetWeightKg'>>; timeZone?: string }
+  | { type: 'weight.add'; weightKg: number; bodyFatPct?: number; date?: ISODate }
   | { type: 'notifications.update'; enabled: boolean; maxPerDay: number }
-  | { type: 'onboarding.complete'; personal: PersonalInfo; goal: Pick<Goal, 'type' | 'pace' | 'targetWeightKg'>; provider: ProviderId | 'none'; layout: WidgetPref[]; consent: Consent['scope'] }
+  | { type: 'onboarding.complete'; personal: PersonalInfo; goal: Pick<Goal, 'type' | 'pace' | 'targetWeightKg'>; provider: ProviderId | 'none'; layout: WidgetPref[]; consent: Consent['scope']; timeZone?: string }
   | { type: 'data.erase' }
   | { type: 'exercise.complete'; exerciseId: string; painAfter: 0 | 1 | 2 | 3 | 4 | 5 }
   | { type: 'plan.shiftPhase'; planId: string; phaseId: string; days: number }
+  | { type: 'plan.setPhaseExercises'; planId: string; phaseId: string; exerciseIds: string[] }
   | { type: 'device.pair'; provider: ProviderId; model?: string }
   | { type: 'device.remove'; id: string }
   /** Données tirées du fournisseur par le serveur (synchro réelle) : ingérées comme un webhook. */
   | { type: 'device.sync'; id: string; payloadType: string; payload: unknown }
   | { type: 'device.recalibrate'; id: string }
   | { type: 'sources.set'; category: SourceCategory; source: 'auto' | string }
-  | { type: 'seen.mark'; area: SeenArea };
+  | { type: 'seen.mark'; area: SeenArea }
+  | { type: 'doc.markSeen' };
 
 const PERM: Record<Command['type'], Permission> = {
   'drink.add': 'hydration:write',
@@ -124,18 +130,22 @@ const PERM: Record<Command['type'], Permission> = {
   'calendar.add': 'calendar:write',
   'consent.revoke': 'consent:write',
   'consent.grant': 'consent:write',
+  'consent.setScope': 'consent:write',
   'profile.update': 'profile:write',
+  'weight.add': 'profile:write',
   'notifications.update': 'profile:write',
   'onboarding.complete': 'profile:write',
   'data.erase': 'account:delete',
   'exercise.complete': 'checkin:write',
   'plan.shiftPhase': 'plan:write',
+  'plan.setPhaseExercises': 'plan:write',
   'device.pair': 'profile:write',
   'device.remove': 'profile:write',
   'device.sync': 'history:write',
   'device.recalibrate': 'profile:write',
   'sources.set': 'profile:write',
   'seen.mark': 'profile:write',
+  'doc.markSeen': 'alerts:read',
 };
 
 export class CommandError extends Error {
@@ -405,22 +415,55 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
     }
 
     case 'consent.grant': {
+      const scope = cmd.scope?.length ? [...new Set(cmd.scope)] : [...ALL_CONSENT_SCOPES];
       const existing = store.consents.find((c) => c.operatorId === operatorId && c.docId === profile.docId);
       if (existing) {
         existing.revokedAt = null;
         existing.grantedAt = now.toISOString();
-      } else store.consents.push({ operatorId, docId: profile.docId, scope: ['sleep', 'activity', 'heart', 'nutrition', 'glucose', 'pain', 'injuries'], grantedAt: now.toISOString(), revokedAt: null, version: '1.0' });
+        if (cmd.scope?.length) existing.scope = scope;
+      } else store.consents.push({ operatorId, docId: profile.docId, scope, grantedAt: now.toISOString(), revokedAt: null, version: '1.0' });
       audit('Partage avec le staff accordé');
       return null;
+    }
+
+    case 'consent.setScope': {
+      const clean = [...new Set(cmd.scope)].filter((s): s is ConsentScope => ALL_CONSENT_SCOPES.includes(s));
+      if (!clean.length) {
+        for (const c of store.consents) if (c.operatorId === operatorId && !c.revokedAt) c.revokedAt = now.toISOString();
+        audit('Partage avec le staff révoqué (aucune catégorie sélectionnée)');
+        return null;
+      }
+      const existing = store.consents.find((c) => c.operatorId === operatorId && c.docId === profile.docId);
+      if (existing) {
+        existing.scope = clean;
+        existing.revokedAt = null;
+        existing.grantedAt = now.toISOString();
+      } else {
+        store.consents.push({ operatorId, docId: profile.docId, scope: clean, grantedAt: now.toISOString(), revokedAt: null, version: '1.0' });
+      }
+      audit(`Périmètre de partage mis à jour (${clean.length} catégories)`);
+      return clean;
     }
 
     // ── Mon compte & objectif ──
     case 'profile.update': {
       const before = { ...profile.personal };
       if (cmd.personal) profile.personal = sanitizePersonal({ ...profile.personal, ...cmd.personal });
+      if (cmd.timeZone && cmd.timeZone.length <= 64) profile.timeZone = cmd.timeZone;
       if (cmd.goal) {
         const changedType = cmd.goal.type && cmd.goal.type !== profile.goal.type;
-        profile.goal = { ...profile.goal, ...cmd.goal, since: changedType ? toISODate(now) : profile.goal.since };
+        profile.goal = { ...profile.goal, ...cmd.goal, since: changedType ? toISODate(now, profile.timeZone) : profile.goal.since };
+      }
+      if (cmd.personal && (before.weightKg !== profile.personal.weightKg || before.bodyFatPct !== profile.personal.bodyFatPct)) {
+        const entry: WeightEntry = {
+          id: uid('wt'),
+          operatorId,
+          date: toISODate(now, profile.timeZone),
+          at: now.toISOString(),
+          weightKg: profile.personal.weightKg,
+          bodyFatPct: profile.personal.bodyFatPct,
+        };
+        store.weights.push(entry);
       }
       const changes: string[] = [];
       if (cmd.personal) {
@@ -430,6 +473,17 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
       audit(`Profil mis à jour${changes.length ? ` · ${changes.join(', ')}` : ''}`);
       return profile;
     }
+    case 'weight.add': {
+      const weightKg = clamp(round(cmd.weightKg, 1), 40, 180);
+      const bodyFatPct = cmd.bodyFatPct === undefined || cmd.bodyFatPct === null ? undefined : clamp(round(cmd.bodyFatPct, 1), 4, 50);
+      const date = cmd.date && /^\d{4}-\d{2}-\d{2}$/.test(cmd.date) ? cmd.date : toISODate(now, profile.timeZone);
+      const entry: WeightEntry = { id: uid('wt'), operatorId, date, at: now.toISOString(), weightKg, bodyFatPct };
+      store.weights.push(entry);
+      profile.personal.weightKg = weightKg;
+      if (bodyFatPct !== undefined) profile.personal.bodyFatPct = bodyFatPct;
+      audit(`Pesée enregistrée : ${weightKg.toString().replace('.', ',')} kg${bodyFatPct !== undefined ? ` · ${bodyFatPct.toString().replace('.', ',')} % MG` : ''}`);
+      return entry;
+    }
     case 'notifications.update': {
       profile.notifications = { enabled: cmd.enabled, maxPerDay: clamp(Math.round(cmd.maxPerDay), 0, 6) };
       audit(`Rappels ${cmd.enabled ? `activés (${profile.notifications.maxPerDay}/jour max)` : 'désactivés'}`);
@@ -437,8 +491,17 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
     }
     case 'onboarding.complete': {
       profile.personal = sanitizePersonal(cmd.personal);
-      profile.goal = { ...cmd.goal, since: toISODate(now) };
+      if (cmd.timeZone && cmd.timeZone.length <= 64) profile.timeZone = cmd.timeZone;
+      profile.goal = { ...cmd.goal, since: toISODate(now, profile.timeZone) };
       profile.layout = cmd.layout.length ? cmd.layout : profile.layout;
+      store.weights.push({
+        id: uid('wt'),
+        operatorId,
+        date: toISODate(now, profile.timeZone),
+        at: now.toISOString(),
+        weightKg: profile.personal.weightKg,
+        bodyFatPct: profile.personal.bodyFatPct,
+      });
       if (cmd.provider !== 'none') pairDevice(store, operatorId, cmd.provider, author, now);
       store.consents = store.consents.filter((c) => c.operatorId !== operatorId);
       if (cmd.consent.length) store.consents.push({ operatorId, docId: profile.docId, scope: cmd.consent, grantedAt: now.toISOString(), revokedAt: null, version: '1.0' });
@@ -448,6 +511,9 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
     }
     case 'data.erase': {
       const keep = <T extends { operatorId: string }>(xs: T[]) => xs.filter((x) => x.operatorId !== operatorId);
+      const myDevices = store.devices.filter((d) => d.operatorId === operatorId);
+      const myDeviceIds = new Set(myDevices.map((d) => d.id));
+      const garminExternalIds = myDevices.filter((d) => d.link === 'garmin_health' && d.externalId).map((d) => d.externalId!);
       store.sleeps = keep(store.sleeps);
       store.dailies = keep(store.dailies);
       store.activities = keep(store.activities);
@@ -461,18 +527,29 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
       store.events = keep(store.events);
       store.calendar = keep(store.calendar);
       store.devices = keep(store.devices);
+      store.calibrations = store.calibrations.filter((c) => !myDeviceIds.has(c.deviceId));
+      store.weights = keep(store.weights);
       store.consents = keep(store.consents);
       store.accessLog = keep(store.accessLog);
       store.audit = keep(store.audit);
+      delete store.seen[operatorId];
+      for (const map of Object.values(store.docSeen)) delete map[operatorId];
+      profile.personal = { ...DEFAULT_PERSONAL };
+      profile.goal = { type: 'maintien', pace: 'standard', since: toISODate(now, profile.timeZone) };
+      profile.sources = undefined;
       profile.onboardedAt = null;
       audit('Toutes les données ont été supprimées à la demande de l’opérateur');
-      return null;
+      return { garminExternalIds };
     }
 
     // ── Nouveautés vues (pas d'entrée au journal : ce n'est pas une modification de données) ──
     case 'seen.mark': {
       store.seen[operatorId] = { ...(store.seen[operatorId] ?? {}), [cmd.area]: now.toISOString() };
       return store.seen[operatorId];
+    }
+    case 'doc.markSeen': {
+      store.docSeen[actor.userId] = { ...(store.docSeen[actor.userId] ?? {}), [operatorId]: now.toISOString() };
+      return store.docSeen[actor.userId];
     }
 
     // ── Appareils & sources ──
@@ -513,7 +590,7 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
     // ── Rééducation ──
     case 'exercise.complete': {
       const ex = must(findExercise(cmd.exerciseId), 'Exercice');
-      const c = { id: uid('cmp'), operatorId, exerciseId: ex.id, date: toISODate(now), at: now.toISOString(), painAfter: cmd.painAfter };
+      const c = { id: uid('cmp'), operatorId, exerciseId: ex.id, date: toISODate(now, profile.timeZone), at: now.toISOString(), painAfter: cmd.painAfter };
       store.completions.push(c);
       store.events.push({ id: uid('evt'), operatorId, at: now.toISOString(), kind: 'exercise_done', title: `${ex.name} validé`, detail: `Ressenti : ${cmd.painAfter}/5`, addedBy: author });
       audit(`Exercice validé : ${ex.name} (douleur ${cmd.painAfter}/5)`);
@@ -533,9 +610,21 @@ export function dispatch(store: DataStore, actor: Actor, operatorId: string, cmd
       }
       plan.updatedAt = now.toISOString();
       store.calendar = store.calendar.filter((c) => !(c.operatorId === operatorId && c.id.startsWith(`cal_${plan.id}`)) && !plan.phases.some((p) => c.id === `cal_${p.id}`));
-      store.calendar.push(...planCalendarItems(plan, toISODate(now)));
+      store.calendar.push(...planCalendarItems(plan, toISODate(now, profile.timeZone)));
       store.events.push({ id: uid('evt'), operatorId, at: now.toISOString(), kind: 'plan_updated', title: `Plan de retour ajusté : « ${plan.phases[i].name} » ${days > 0 ? `+${days}` : days} j`, addedBy: author });
       audit(`Plan de retour ajusté : phase « ${plan.phases[i].name} » ${days > 0 ? 'prolongée' : 'raccourcie'} de ${Math.abs(days)} j`);
+      return plan;
+    }
+    case 'plan.setPhaseExercises': {
+      const plan = mine(store.plans, cmd.planId, 'Plan de retour');
+      const ph = plan.phases.find((p) => p.id === cmd.phaseId);
+      if (!ph) throw new CommandError(404, 'Phase introuvable');
+      const valid = [...new Set(cmd.exerciseIds)].filter((id) => !!findExercise(id));
+      if (!valid.length) throw new CommandError(400, 'Au moins un exercice valide est requis');
+      ph.exerciseIds = valid;
+      plan.updatedAt = now.toISOString();
+      store.events.push({ id: uid('evt'), operatorId, at: now.toISOString(), kind: 'plan_updated', title: `Exercices ajustés · phase « ${ph.name} »`, addedBy: author });
+      audit(`Exercices de la phase « ${ph.name} » mis à jour (${valid.length} exercices)`);
       return plan;
     }
 
@@ -740,7 +829,8 @@ export function scaleItem(i: MealItemInput, grams: number): MealItemInput {
 
 // ───────────────────────── Lectures ─────────────────────────
 
-export function getScoreDetail(store: DataStore, operatorId: string, key: ScoreKey, now = new Date(), days = 30, date?: ISODate) {
+export function getScoreDetail(store: DataStore, operatorId: string, key: ScoreKey, now = new Date(), days = 30, date?: ISODate, allowedScope?: ConsentScope[]) {
+  if (!scopeAllowsScore(allowedScope, key)) throw new CommandError(403, `Catégorie non partagée (${SCORE_META[key].label})`);
   const ctx = buildContext(store, operatorId, now);
   const hist = scoreHistory(ctx, date ?? ctx.today, days);
   const today = hist.at(-1)!.scores[key];
@@ -755,8 +845,11 @@ export function getScoreDetail(store: DataStore, operatorId: string, key: ScoreK
 export type HistoryKind = 'forme' | 'sommeil' | 'douleur' | 'nutrition';
 
 /** Historique modifiable de chaque onglet (14 jours par défaut, du plus récent au plus ancien). */
-export function getHistory(store: DataStore, operatorId: string, kind: HistoryKind, now = new Date(), days = 14) {
-  const today = toISODate(now);
+export function getHistory(store: DataStore, operatorId: string, kind: HistoryKind, now = new Date(), days = 14, allowedScope?: ConsentScope[]) {
+  if (!scopeAllowsScore(allowedScope, kind)) throw new CommandError(403, `Catégorie non partagée (${SCORE_META[kind].label})`);
+  const profile = store.profiles.find((p) => p.userId === operatorId);
+  const tz = profile?.timeZone;
+  const today = toISODate(now, tz);
   const from = addDays(today, -(days - 1));
   const inRange = (d: string) => d >= from && d <= today;
   const byDesc = (a: { at?: string; start?: string }, b: { at?: string; start?: string }) => (b.at ?? b.start ?? '').localeCompare(a.at ?? a.start ?? '');
@@ -785,7 +878,7 @@ export function getHistory(store: DataStore, operatorId: string, kind: HistoryKi
       const ctx = buildContext(store, operatorId, now);
       const devName = (id?: string) => (id && id !== 'manual' ? store.devices.find((d) => d.id === id)?.model ?? id : 'Saisie');
       const sessions = [...ctx.sleeps.values(), ...ctx.naps.values()]
-        .filter((x) => inRange(x.date))
+        .filter((x) => inRange(x.date) && x.totals.deep + x.totals.light + x.totals.rem > 0)
         .map((x) => {
           const r = ctx.resolution.days.get(x.date);
           return { ...x, sourceLabel: devName(x.nap ? x.deviceId : r?.used.sleep), heartSourceLabel: x.nap ? null : r?.used.heart && r.used.heart !== r.used.sleep ? devName(r.used.heart) : null, otherSources: x.nap ? 0 : Math.max(0, (r?.candidates.sleep ?? 1) - 1) };
@@ -797,7 +890,7 @@ export function getHistory(store: DataStore, operatorId: string, kind: HistoryKi
       return {
         kind,
         entries: store.checkins.filter((c) => c.operatorId === operatorId && inRange(c.date) && (c.pains.length > 0 || c.noPain || c.context === 'pain_entry')).sort(byDesc),
-        injuries: store.injuries.filter((i) => i.operatorId === operatorId),
+        injuries: !allowedScope || allowedScope.includes('injuries') ? store.injuries.filter((i) => i.operatorId === operatorId) : [],
         activities: Object.fromEntries(store.activities.filter((a) => a.operatorId === operatorId && inRange(a.date)).map((a) => [a.id, a.label])),
       };
     case 'nutrition':
@@ -806,7 +899,7 @@ export function getHistory(store: DataStore, operatorId: string, kind: HistoryKi
         days: dates.map((date) => ({
           date,
           meals: store.meals.filter((m) => m.operatorId === operatorId && m.date === date).sort(byDesc),
-          drinks: store.hydration.filter((h) => h.operatorId === operatorId && toISODate(new Date(h.at)) === date).sort(byDesc),
+          drinks: store.hydration.filter((h) => h.operatorId === operatorId && toISODate(new Date(h.at), tz) === date).sort(byDesc),
         })),
       };
   }
@@ -871,12 +964,16 @@ export function getProfileView(store: DataStore, operatorId: string, now = new D
   const ctx = buildContext(store, operatorId, now);
   const user = store.users.find((u) => u.id === operatorId)!;
   const consent = store.consents.find((c) => c.operatorId === operatorId && !c.revokedAt) ?? null;
+  const weights = (store.weights ?? [])
+    .filter((w) => w.operatorId === operatorId)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.at.localeCompare(b.at));
   return {
     user: { id: user.id, firstName: user.firstName, lastName: user.lastName, callsign: user.callsign },
     profile: ctx.profile,
     plan: ctx.plan,
     consent,
     devices: store.devices.filter((d) => d.operatorId === operatorId),
+    weights,
   };
 }
 

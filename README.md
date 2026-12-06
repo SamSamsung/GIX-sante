@@ -21,22 +21,17 @@ Profils de démo :
 - **NOVA** : nouvel arrivant, parcours d'inscription complet.
 - **Doc** : espace staff (liste triée par alerte, blessure → Plan de retour, consignes, rendez-vous, historiques modifiables, journal).
 
-## Branche
+## Architecture cible (100 % interne entreprise)
 
-Tout le travail se fait directement sur la branche principale `claude/determined-shannon-4ibg1o`, déployée en production sur `gixsante.vercel.app`.
+L'application est conçue pour un déploiement **entièrement interne** (hébergement, base de données, SSO et IA internes — voir `docs/06-integration-interne.md`). La branche `claude/determined-shannon-4ibg1o` et la prévisualisation (`gixsante.vercel.app`) servent uniquement de **prototype temporaire** en attendant la mise en production en interne.
 
-## Agent IA repas (API Claude)
+## Agent IA repas (IA interne par défaut)
 
-La reconnaissance des repas et le calcul des macros passent par l'API Claude, côté serveur :
-- `api/ai/recognize.ts` et `api/ai/nutrition.ts` sur Vercel ;
-- `/api/ai/*` sur l'API locale.
-
-Pour l'activer :
-1. Crée une clé sur console.anthropic.com (facturation à l'usage).
-2. Dans Vercel → projet **gixsante** → Settings → Environment Variables, ajoute `ANTHROPIC_API_KEY`.
-3. Redéploie.
-
-Sans clé, l'app utilise une simulation et l'indique à l'écran.
+La reconnaissance des repas et le calcul des macros passent côté serveur via `packages/ai` (`/api/ai/*` sur l'API Fastify, ou `api/ai/*` en prévisualisation) selon la priorité :
+1. **Fournisseur programmatique** (`setMealAiProvider`) si l'entreprise expose déjà un SDK interne ;
+2. **Passerelle IA interne compatible OpenAI** (`GIX_AI_PROVIDER=internal` + `GIX_AI_BASE_URL` / `GIX_AI_MODEL`, recommandé) ;
+3. **Simulation locale hors-ligne** (`GIX_AI_PROVIDER=none`, ou sans configuration IA), indiquée à l'écran ;
+4. **Adaptateur Claude optionnel** (`GIX_AI_PROVIDER=anthropic` + `ANTHROPIC_API_KEY`) réservé au prototype temporaire.
 
 ## Garmin entreprise (toute l'équipe)
 
@@ -58,15 +53,16 @@ Le profil **ZEV** n'a aucune donnée fictive : sa montre est lue en direct via l
 - Production : clés stockées chiffrées dans la base interne, et la route protégée par l'authentification interne
   (sur Vercel, le prototype n'a pas d'authentification : quiconque connaît l'URL peut lire les résumés de Zev).
 
-## Déploiement (Vercel)
+## Déploiement (interne vs prototype)
 
-`vercel.json` à la racine : `npm run build`, sortie dans `apps/web/dist`. Le site est statique, donc la PWA tourne en mode démo hors-ligne (pas d'API sur Vercel).
+- **Cible entreprise (recommandé)** : hébergement interne Node/Docker (`Dockerfile`, `docker-compose.yml`), base de données interne (`StoreAdapter`), SSO d'entreprise (`GIX_AUTH=proxy`) et IA interne (`GIX_AI_PROVIDER=internal` + `GIX_AI_BASE_URL`). Guide complet : `docs/06-integration-interne.md`.
+- **Prévisualisation prototype uniquement** : `vercel.json` déploie un build statique (`apps/web/dist`) en mode démo hors-ligne sur Vercel pour tester l'interface avant l'installation interne.
 
 ## Structure
 
 ```
-packages/ai     Agent IA repas (API Claude, serveur uniquement)
-api/ai          Fonctions Vercel de l'agent IA repas
+packages/ai     Agent IA repas (client IA interne OpenAI-compatible, provider custom, simulation locale, option Claude prototype)
+api/ai          Fonctions de prévisualisation Vercel (optionnelles)
 packages/core   Moteur partagé (navigateur + serveur) :
   types.ts        modèle de données interne unique
   providers/      adaptateurs Garmin, Polar, Apple Santé, WHOOP, Oura (+ Libre) avec mocks au format réel

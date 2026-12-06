@@ -180,6 +180,17 @@ export interface OperatorProfile {
   onboardedAt: ISODateTime | null;
   /** Arbitrage des sources entre capteurs (absent = tout en automatique). */
   sources?: SourcePrefs;
+  /** Fuseau horaire IANA de l'opérateur (ex. « Europe/Paris ») pour les calculs de journée et rappels côté serveur. */
+  timeZone?: string;
+}
+
+export interface WeightEntry {
+  id: string;
+  operatorId: string;
+  date: ISODate;
+  at: ISODateTime;
+  weightKg: number;
+  bodyFatPct?: number;
 }
 
 export interface DrinkPreset {
@@ -197,10 +208,12 @@ export interface EditInfo {
   original: Record<string, unknown>;
 }
 
+export type ConsentScope = 'sleep' | 'activity' | 'heart' | 'nutrition' | 'glucose' | 'pain' | 'injuries';
+
 export interface Consent {
   operatorId: string;
   docId: string;
-  scope: Array<'sleep' | 'activity' | 'heart' | 'nutrition' | 'glucose' | 'pain' | 'injuries'>;
+  scope: ConsentScope[];
   grantedAt: ISODateTime;
   revokedAt: ISODateTime | null;
   version: string;
@@ -370,8 +383,8 @@ export interface Meal {
   correctedByOperator: boolean;
   /** Comment le repas a été ajouté. */
   source?: 'photo' | 'manual' | 'seed';
-  /** Moteur d'analyse : API Claude ou simulation (démo sans clé). */
-  analyzer?: 'claude' | 'mock' | 'database';
+  /** Moteur d'analyse : IA interne de l'entreprise, prototype Claude, table locale ou simulation. */
+  analyzer?: 'internal_ai' | 'claude' | 'mock' | 'database';
   addedBy?: Author;
   edited?: EditInfo;
 }

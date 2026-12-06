@@ -2,17 +2,19 @@
  * Règles d'alertes pour le médecin (calculées à la volée, jamais montrées comme un reproche à l'opérateur).
  * Niveaux : `act` (à traiter) > `watch` (à surveiller) > `info`.
  */
-import { buildContext } from './context';
-import { addDays, daysBetween, hoursSince, mean, toISODate } from './util';
+import { activeConsent, scopeAllowsScore } from './access';
+import { buildContext, type OpContext } from './context';
+import { addDays, daysBetween, hoursSince, mean } from './util';
 import { scoresForDate, activeInjuries } from './scoring';
 import type { DataStore } from './store';
-import type { Alert, AlertLevel } from './types';
+import type { Alert, AlertLevel, ScoreKey } from './types';
 import { ZONE_LABELS } from './services';
+import { computeDocUnread } from './unread';
 
 export const ALERT_RANK: Record<AlertLevel, number> = { act: 3, watch: 2, info: 1 };
 
-export function computeAlerts(store: DataStore, operatorId: string, now = new Date()): Alert[] {
-  const ctx = buildContext(store, operatorId, now);
+export function computeAlerts(store: DataStore, operatorId: string, now = new Date(), existingCtx?: OpContext): Alert[] {
+  const ctx = existingCtx ?? buildContext(store, operatorId, now);
   const today = ctx.today;
   const out: Alert[] = [];
   const push = (kind: Alert['kind'], level: AlertLevel, title: string, detail: string, since: string) =>
@@ -67,34 +69,65 @@ export function computeAlerts(store: DataStore, operatorId: string, now = new Da
     if (missed) push('rehab_not_followed', 'watch', 'Rééducation non suivie', `Aucun exercice validé depuis 2 jours (phase « ${current.name} »).`, now.toISOString());
   }
 
-  // 5. Consentement révoqué
-  if (store.consents.some((c) => c.operatorId === operatorId && c.revokedAt)) push('consent_revoked', 'info', 'Partage révoqué', 'L’opérateur a retiré son consentement.', now.toISOString());
+  // 5. Consentement révoqué (uniquement si aucun consentement actif n'est en place)
+  const hasActive = store.consents.some((c) => c.operatorId === operatorId && !c.revokedAt);
+  if (!hasActive && store.consents.some((c) => c.operatorId === operatorId && c.revokedAt)) {
+    push('consent_revoked', 'info', 'Partage révoqué', 'L’opérateur a retiré son consentement.', now.toISOString());
+  }
 
   return out.sort((a, b) => ALERT_RANK[b.level] - ALERT_RANK[a.level]);
 }
 
-/** Vue d'ensemble du Doc : ses opérateurs, triés par niveau d'alerte. */
-export function docOverview(store: DataStore, docId: string, now = new Date()) {
-  const today = toISODate(now);
+/** Opérateurs rattachés au médecin ayant retiré leur consentement (aucune donnée de santé exposée). */
+export function docRevokedOperators(store: DataStore, docId: string) {
   return store.profiles
-    .filter((p) => p.docId === docId && store.consents.some((c) => c.operatorId === p.userId && c.docId === docId && !c.revokedAt))
+    .filter((p) => p.docId === docId && !activeConsent(store, p.userId, docId))
     .map((p) => {
+      const user = store.users.find((u) => u.id === p.userId);
+      const revoked = store.consents.find((c) => c.operatorId === p.userId && c.docId === docId && c.revokedAt);
+      if (!user || !revoked?.revokedAt) return null;
+      return { id: user.id, firstName: user.firstName, lastName: user.lastName, callsign: user.callsign, revokedAt: revoked.revokedAt };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+}
+
+/** Vue d'ensemble du Doc : ses opérateurs, triés par niveau d'alerte, filtrés selon le périmètre consenti. */
+export function docOverview(store: DataStore, docId: string, now = new Date()) {
+  return store.profiles
+    .filter((p) => p.docId === docId && !!activeConsent(store, p.userId, docId))
+    .map((p) => {
+      const consent = activeConsent(store, p.userId, docId)!;
+      const scope = consent.scope;
       const user = store.users.find((u) => u.id === p.userId)!;
       const ctx = buildContext(store, p.userId, now);
+      const today = ctx.today;
       const scores = scoresForDate(ctx, today);
-      const alerts = computeAlerts(store, p.userId, now);
-      const injury = activeInjuries(ctx, today)[0];
+      const alerts = computeAlerts(store, p.userId, now, ctx).filter((a) => {
+        if (a.kind === 'persistent_pain') return scope.includes('pain');
+        if (a.kind === 'rehab_not_followed') return scope.includes('injuries');
+        return true;
+      });
+      const injury = scope.includes('injuries') ? activeInjuries(ctx, today)[0] : undefined;
       const nextCheckup = store.calendar
         .filter((c) => c.operatorId === p.userId && (c.kind === 'checkup' || c.kind === 'staff') && c.start >= now.toISOString())
         .sort((a, b) => a.start.localeCompare(b.start))[0];
       return {
         operator: { id: user.id, firstName: user.firstName, lastName: user.lastName, callsign: user.callsign },
-        scores: Object.fromEntries(Object.entries(scores).map(([k, v]) => [k, { value: v.value, confidence: v.confidence.level, provisional: v.provisional }])),
+        scope,
+        scores: Object.fromEntries(
+          (Object.entries(scores) as Array<[ScoreKey, (typeof scores)[ScoreKey]]>).map(([k, v]) => [
+            k,
+            scopeAllowsScore(scope, k)
+              ? { value: v.value, confidence: v.confidence.level, provisional: v.provisional }
+              : { value: null, confidence: 'none', provisional: false },
+          ]),
+        ),
         alerts,
         level: alerts[0]?.level ?? null,
         lastSync: ctx.lastWatchSync,
         injury: injury ? { id: injury.id, label: injury.label } : null,
         nextCheckup: nextCheckup ? { title: nextCheckup.title, start: nextCheckup.start } : null,
+        unread: computeDocUnread(store, docId, p.userId, now),
       };
     })
     .sort((a, b) => (b.level ? ALERT_RANK[b.level] : 0) - (a.level ? ALERT_RANK[a.level] : 0) || b.alerts.length - a.alerts.length);

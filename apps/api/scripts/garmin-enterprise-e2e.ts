@@ -146,8 +146,20 @@ async function main() {
     await fetch(`${API}/api/garmin/webhooks/${HOOK}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sleeps: [{ userId: 'garmin-user-1', callbackURL: `http://localhost:${FAKE}/wellness-api/rest/sleeps?uploadStartTimeInSeconds=1&uploadEndTimeInSeconds=2` }] }) });
     await new Promise((r) => setTimeout(r, 500));
     assert.equal(accessN, 2, 'jeton renouvelé');
-    const sleep = (await (await fetch(`${API}/api/operators/${op}/history/sommeil`, { headers: auth })).json()) as unknown;
-    assert.ok(JSON.stringify(sleep).includes(today), 'nuit reçue par ping');
+    // 3b. Webhooks séparés `hrv` et `stressDetails` : enrichissent la nuit et la journée existantes sans rien écraser
+    await fetch(`${API}/api/garmin/webhooks/${HOOK}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        hrv: [{ userId: 'garmin-user-1', summaryId: 'h1', calendarDate: today, lastNightAvg: 74, lastNight5MinHigh: 96, startTimeInSeconds: daySec }],
+        stressDetails: [{ userId: 'garmin-user-1', summaryId: 'st1', calendarDate: today, timeOffsetBodyBatteryValues: { '0': 82, '36000': 41 } }],
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const sleep = (await (await fetch(`${API}/api/operators/${op}/history/sommeil`, { headers: auth })).json()) as { sessions: Array<{ date: string; avgHrv?: number }> };
+    const todaySleep = sleep.sessions.find((s) => s.date === today);
+    assert.ok(todaySleep, 'nuit reçue par ping');
+    assert.equal(todaySleep.avgHrv, 74, 'VFC issue d’un webhook séparé bien fusionnée');
     // Ping vers un autre domaine → refusé (pas de requête vers une adresse arbitraire)
     await fetch(`${API}/api/garmin/webhooks/${HOOK}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sleeps: [{ userId: 'garmin-user-1', callbackURL: 'http://evil.example/x' }] }) });
     await new Promise((r) => setTimeout(r, 300));
